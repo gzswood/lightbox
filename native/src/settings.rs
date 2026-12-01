@@ -105,28 +105,62 @@ const DNAV: f32 = 42.0;
 const DROW_H: f32 = 42.0;
 const DBTN_W: f32 = 84.0;
 const DBTN_H: f32 = 34.0;
-/// 内容区起始 y。页头标题和左侧第一个导航项同高（14~50），
-/// 下面留 12 的呼吸空间就够 —— 之前的 74 让标题和内容之间空了一大块。
-const DCONTENT_TOP: f32 = 62.0;
+/// 内容区起始 y。
+///
+/// 页头标题已经去掉（顶部只剩系统标题栏），内容直接从 30 起 ——
+/// 之前 62 是给「页头标题 + 12 呼吸空间」留的，现在这一块全给内容。
+/// 收纳盒管理页因此一屏能多看两行。
+const DCONTENT_TOP: f32 = 30.0;
 /// 内容区下边界：贴着页脚分隔线（页脚线在 DH - DFOOT），留 6 的余量
 const DCONTENT_GAP: f32 = 6.0;
 /// 列表下方「+」按钮：距最后一行 8、168×34、主色底白加号
 const DADD_GAP: f32 = 8.0;
 const DADD_W: f32 = 168.0;
 const DADD_H: f32 = 34.0;
-/// 主界面模式标题 / 模式按钮 / 开关行相对「最后一行底部」的偏移。
-/// 顺序是「+ 按钮 → 主界面模式 → 长条上隐藏名称」：先选模式，再配这个模式的显示项。
-const DMODE_LABEL_Y: f32 = 66.0;
-const DMODE_BTN_Y: f32 = 92.0;
-const DSWITCH_Y: f32 = 142.0;
-/// 行下方那一整块（+ 按钮 / 主界面模式 / 隐藏名称）的总高，
-/// 用来算「整页要不要滚动」：5 个盒子刚好不滚动，6 个起出现滚动条。
-const DBLOCK_H: f32 = 184.0;
+/// 「主界面模式」页三块设定（相对内容区顶部）。
+///
+/// 每块 = 一行小标题 + 一行卡片；同类选项横着摆三张卡片（见用户给的示意图），
+/// 卡片里左边文字、右边圆点 / 方框，整张卡片都能点。
+const DMAIN_CARD_H: f32 = 44.0;
+/// 三张卡片之间的横向间隙
+const DMAIN_CARD_GAP: f32 = 16.0;
+/// 分组小标题占的高度
+const DMAIN_TITLE_H: f32 = 20.0;
+/// 标题底 → 卡片顶的呼吸
+const DMAIN_TITLE_TO_CARD: f32 = 6.0;
+/// 上一行卡片底 → 下一块标题顶的空白（比卡片内边距大，块才分得开）
+const DMAIN_BLOCK_GAP: f32 = 22.0;
+
+const DMAIN_MODE_TITLE: f32 = 0.0;
+/// 主界面模式：任务栏模式 / Dock 模式 / 隐藏盒子名称（三张卡片一行）
+const DMAIN_MODE_CARDS: f32 = DMAIN_MODE_TITLE + DMAIN_TITLE_H + DMAIN_TITLE_TO_CARD;
+const DMAIN_DOCK_TITLE: f32 = DMAIN_MODE_CARDS + DMAIN_CARD_H + DMAIN_BLOCK_GAP;
+/// Dock 位置：屏幕左侧 / 屏幕底部 / 屏幕右侧
+const DMAIN_DOCK_CARDS: f32 = DMAIN_DOCK_TITLE + DMAIN_TITLE_H + DMAIN_TITLE_TO_CARD;
+const DMAIN_SIZE_TITLE: f32 = DMAIN_DOCK_CARDS + DMAIN_CARD_H + DMAIN_BLOCK_GAP;
+/// Dock 图标大小：标题单独一行，下面一整条滑块 + 当前像素值
+const DMAIN_SIZE_ROW: f32 = DMAIN_SIZE_TITLE + DMAIN_TITLE_H + DMAIN_TITLE_TO_CARD;
+const DMAIN_SIZE_H: f32 = 26.0;
+/// 滑块轨道高度（细条）与旋钮直径
+const DSLIDER_H: f32 = 4.0;
+const DSLIDER_KNOB: f32 = 13.0;
+/// 收纳盒列表下方「+」按钮这一块的总高（新建按钮 + 上下留白），
+/// 用来算整页要不要滚动。
+const DADD_BLOCK_H: f32 = 54.0;
 /// 页面滚动条宽度（贴在窗口右边缘的细条）
 const DSCROLL_W: f32 = 5.0;
 /// 行内「解散 / 删除」按钮宽度。88 是去掉描边后按 11px 字重新量的：
 /// 5 个汉字约 55，两侧各留 16，视觉上不再顶到边。
 const DROWBTN_W: f32 = 88.0;
+/// 关于页顶部那块信息卡片（绝对坐标，整页会被 `content_shift` 平移到内容区顶）：
+/// 卡顶 72、高 92，名称行 93、简介行 123 —— 上下留白各 21，两行之间 10。
+const DABOUT_CARD_TOP: f32 = 72.0;
+const DABOUT_CARD_H: f32 = 92.0;
+const DABOUT_NAME_Y: f32 = 93.0;
+const DABOUT_TAGLINE_Y: f32 = 123.0;
+/// 两个操作按钮（开源链接 / 检查更新）的顶边：卡片下方留 26 / 16
+const DABOUT_ROW1_Y: f32 = 190.0;
+const DABOUT_ROW2_Y: f32 = 240.0;
 /// 关于页「更新信息」文本框（只有查到新版本时才画），在检查更新按钮下方
 /// 关于页底部那枚「收纳盒」图标的边长（逻辑像素）。
 ///
@@ -155,33 +189,33 @@ const LOGO_COLORS: [(u8, u8, u8); 8] = [
     (0x8E, 0x02, 0x44),
 ];
 
-const DNOTES_TOP: f32 = 268.0;
+const DNOTES_TOP: f32 = 286.0;
 const DNOTES_BOTTOM: f32 = 490.0;
 const DNOTES_LINE: f32 = 18.0;
 
 /// 左侧导航页
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    /// 收纳盒列表：只放列表管理和新建，界面配置全挪到「主界面模式」页
     Boxes,
+    /// 主界面模式 / Dock 位置 / Dock 图标大小 / 隐藏名称
+    Main,
     Look,
     Features,
     About,
 }
 
-const TABS: [Tab; 4] = [Tab::Boxes, Tab::Look, Tab::Features, Tab::About];
+const TABS: [Tab; 5] = [Tab::Boxes, Tab::Main, Tab::Look, Tab::Features, Tab::About];
 
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::Boxes => "收纳盒设置",
+            Tab::Boxes => "收纳盒管理",
+            Tab::Main => "主界面模式",
             Tab::Look => "外观",
             Tab::Features => "功能设置",
             Tab::About => "关于",
         }
-    }
-
-    fn title(self) -> &'static str {
-        self.label()
     }
 }
 
@@ -218,6 +252,10 @@ enum Hit {
     ResetColor,
     Switch(Setting),
     Mode(bool),
+    /// Dock 模式贴哪条屏幕边（左 / 底 / 右）
+    Dock(config::DockSide),
+    /// Dock 图标大小的滑块（命中区是整条轨道，按下即定位）
+    DockSize,
     OpenDir,
     CheckUpdate,
     Download,
@@ -374,6 +412,8 @@ struct Settings {
     page: i32,
     /// 正在拖整页滚动条：抓住手柄时的鼠标相对手柄顶部的偏移（像素）
     scroll_drag: Option<i32>,
+    /// 正在拖 Dock 图标大小的滑块（按住不放时鼠标横移就连续调）
+    size_drag: bool,
     /// 关于页「更新信息」文本框滚到第几行
     notes_scroll: usize,
     hover: Option<Hit>,
@@ -408,6 +448,7 @@ fn state() -> &'static Mutex<Settings> {
             selected: 0,
             page: 0,
             scroll_drag: None,
+            size_drag: false,
             notes_scroll: 0,
             hover: None,
             drag_win: None,
@@ -494,7 +535,7 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
     let row_h = (DROW_H * scale).round() as i32;
     let (ctop, cbot) = content_band(scale);
     let view = cbot - ctop;
-    let content_h = cfg.boxes.len() as i32 * row_h + (DBLOCK_H * scale).round() as i32;
+    let content_h = cfg.boxes.len() as i32 * row_h + (DADD_BLOCK_H * scale).round() as i32;
     let max_page = (content_h - view).max(0);
     let page = (((selected as i32) + 1) * row_h - view)
         .max(0)
@@ -504,8 +545,12 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
         let mut s = state().lock().unwrap();
         s.tab = want_tab;
         s.notes_scroll = 0;
+        // Dock 模式选的边和任务栏撞了：草稿里先纠正过来（原值不动，
+        // 这样「保存」按钮亮着，用户点一下才会真正落盘）
+        let mut cfg = cfg.clone();
+        normalize_dock(&mut cfg.bar);
         s.draft = cfg.clone();
-        s.orig = cfg;
+        s.orig = cfg.clone();
         s.autostart = auto;
         s.autostart_orig = auto;
         s.selected = selected;
@@ -678,10 +723,72 @@ fn dirty() -> bool {
     s.draft != s.orig || s.autostart != s.autostart_orig
 }
 
+/// Dock 模式下选的边如果和 Windows 任务栏撞了，换成一条能用的（底 → 左 → 右）。
+///
+/// 设置页把它们画成灰的、也点不动，但配置可能是旧版本留下的、或者用户在我们
+/// 没看着的时候把任务栏挪了过去。落盘前统一纠一次，运行时就一定能贴到边。
+fn normalize_dock(bar: &mut config::BarConfig) {
+    if !bar.desktop {
+        return;
+    }
+    let before = bar.dock;
+    let e = before.edge().free_dock(crate::taskbar::edge());
+    if let Some(side) = config::DockSide::of(e) {
+        if side != before {
+            bar.dock = side;
+            // 换了边，旧边上的位置偏移作废，回中间
+            bar.x = 0;
+            bar.y = 0;
+        }
+    }
+}
+
 // —— 布局 ——
 
-/// 算出所有可点区域和列表行矩形。绘制和命中测试共用这一份，避免两处对不上。
-/// `page` = 整页滚动位移（设备像素，向下为正）。
+/// 一行三张卡片里第 `i` 张的位置。
+///
+/// 三张等宽、间隙 `DMAIN_CARD_GAP`：整行铺满内容列，左右两端和上下的标题
+/// 对齐。整张卡片都能点（点文字也算），不用非要戳中右边那颗小圆点。
+fn card_rect(cx: i32, cr: i32, top: i32, i: usize, scale: f32) -> RECT {
+    let r = |v: f32| (v * scale).round() as i32;
+    let gap = r(DMAIN_CARD_GAP);
+    let w = (cr - cx - gap * 2) / 3;
+    let left = cx + (w + gap) * i as i32;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + r(DMAIN_CARD_H),
+    }
+}
+
+/// Dock 图标大小滑块在那一行里的轨道左右端。
+///
+/// 「Dock 图标大小」已经单独占了上面一行，这一行左边不再留标题位；
+/// 右边留给当前像素值（「32px」）。layout、绘制、拖动三处共用这一套坐标。
+fn dock_slider_track(cx: i32, cr: i32, scale: f32) -> (i32, i32) {
+    let r = |v: f32| (v * scale).round() as i32;
+    let right = (cr - r(48.0)).max(cx + r(40.0));
+    (cx, right)
+}
+
+/// 轨道上的 x → 图标边长（像素，夹在配置允许的范围里）
+fn dock_px_at(x: i32, tl: i32, tr: i32) -> u32 {
+    let span = (tr - tl).max(1);
+    let t = ((x - tl) as f32 / span as f32).clamp(0.0, 1.0);
+    let lo = config::DOCK_ICON_MIN as f32;
+    let hi = config::DOCK_ICON_MAX as f32;
+    (lo + (hi - lo) * t).round() as u32
+}
+
+/// 图标边长（像素）→ 轨道上的 x
+fn dock_px_x(px: u32, tl: i32, tr: i32) -> i32 {
+    let lo = config::DOCK_ICON_MIN as f32;
+    let hi = config::DOCK_ICON_MAX as f32;
+    let t = ((px as f32).clamp(lo, hi) - lo) / (hi - lo);
+    tl + ((tr - tl) as f32 * t).round() as i32
+}
+
 fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -> Layout {
     let r = |v: f32| (v * scale).round() as i32;
     let w = r(DW);
@@ -811,9 +918,9 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                 ));
             }
 
-            // 最后一行下面：加号 → 主界面模式 → 主界面隐藏盒子名称
+            // 列表正下方：「+」新建收纳盒（这一页只剩列表和新建，
+            // 界面相关的设置在「主界面模式」页）
             let y0 = top + (box_count as i32) * row_h - page;
-
             let aw = r(DADD_W);
             let ax = cx + (cr - cx - aw) / 2;
             let ay = y0 + r(DADD_GAP);
@@ -827,43 +934,8 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                 },
             ));
 
-            // 主界面隐藏盒子名称（排在模式按钮后面）
-            let ly = y0 + r(DSWITCH_Y);
-            hits.push((
-                Hit::Switch(Setting::HideLabel),
-                RECT {
-                    left: cr - r(42.0),
-                    top: ly + r(6.0),
-                    right: cr,
-                    bottom: ly + r(28.0),
-                },
-            ));
-
-            // 主界面模式：任务栏模式 / 桌面模式
-            let my = y0 + r(DMODE_BTN_Y);
-            let half = (cr - cx - r(8.0)) / 2;
-            hits.push((
-                Hit::Mode(false),
-                RECT {
-                    left: cx,
-                    top: my,
-                    right: cx + half,
-                    bottom: my + r(32.0),
-                },
-            ));
-            hits.push((
-                Hit::Mode(true),
-                RECT {
-                    left: cx + half + r(8.0),
-                    top: my,
-                    right: cr,
-                    bottom: my + r(32.0),
-                },
-            ));
-
-            // 整页滚动条：内容（所有盒子 + 下面那块设置）装不下才出现，
-            // 贴在窗口右边缘，不随内容滚动
-            let content_h = (box_count as i32) * row_h + r(DBLOCK_H);
+            // 整页滚动条：盒子多到装不下才出现，贴在窗口右边缘，不随内容滚动
+            let content_h = (box_count as i32) * row_h + r(DADD_BLOCK_H);
             let view_h = bottom - top;
             if content_h > view_h {
                 let track = RECT {
@@ -886,6 +958,41 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                 };
                 hits.push((Hit::Scrollbar, track));
                 scrollbar = Some((track, thumb));
+            }
+        }
+        Tab::Main => {
+            let (top, _bottom) = content_band(scale);
+            let y0 = top;
+            // 主界面模式：任务栏模式 / Dock 模式 / 隐藏盒子名称 —— 三张卡片一行。
+            // 用户给的示意图就是这个样子：同类选项横着摆，各自带一圈细边框。
+            let card_y = y0 + r(DMAIN_MODE_CARDS);
+            for (i, desktop) in [false, true].into_iter().enumerate() {
+                hits.push((Hit::Mode(desktop), card_rect(cx, cr, card_y, i, scale)));
+            }
+            hits.push((
+                Hit::Switch(Setting::HideLabel),
+                card_rect(cx, cr, card_y, 2, scale),
+            ));
+
+            // Dock 位置：左 / 底 / 右 三选一，同样三张卡片一行
+            let dock_y = y0 + r(DMAIN_DOCK_CARDS);
+            for (i, side) in config::DockSide::ALL.iter().enumerate() {
+                hits.push((Hit::Dock(*side), card_rect(cx, cr, dock_y, i, scale)));
+            }
+
+            // Dock 图标大小：左边一个字都没有，整条轨道从内容区左沿开始
+            {
+                let ry = y0 + r(DMAIN_SIZE_ROW);
+                let (tl, tr) = dock_slider_track(cx, cr, scale);
+                hits.push((
+                    Hit::DockSize,
+                    RECT {
+                        left: tl - r(6.0),
+                        top: ry,
+                        right: tr + r(6.0),
+                        bottom: ry + r(DMAIN_SIZE_H),
+                    },
+                ));
             }
         }
         Tab::Look => {
@@ -964,18 +1071,18 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                 Hit::OpenLink,
                 RECT {
                     left: cx,
-                    top: r(166.0),
+                    top: r(DABOUT_ROW1_Y),
                     right: cx + r(112.0),
-                    bottom: r(200.0),
+                    bottom: r(DABOUT_ROW1_Y) + r(34.0),
                 },
             ));
             hits.push((
                 Hit::CheckUpdate,
                 RECT {
                     left: cx,
-                    top: r(222.0),
+                    top: r(DABOUT_ROW2_Y),
                     right: cx + r(112.0),
-                    bottom: r(256.0),
+                    bottom: r(DABOUT_ROW2_Y) + r(34.0),
                 },
             ));
             if has_update {
@@ -983,9 +1090,9 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                     Hit::Download,
                     RECT {
                         left: cx + r(120.0),
-                        top: r(222.0),
+                        top: r(DABOUT_ROW2_Y),
                         right: cx + r(232.0),
-                        bottom: r(256.0),
+                        bottom: r(DABOUT_ROW2_Y) + r(34.0),
                     },
                 ));
             }
@@ -1053,7 +1160,7 @@ fn hit_at(x: i32, y: i32, scale: f32) -> Option<Hit> {
 
 /// 这个命中区能不能点（边界上的 ↑ / ↓、空盒子的「解散」、没改动时的「应用」是灰的）
 fn clickable(h: Hit) -> bool {
-    let (is_dirty, count, ids) = {
+    let (is_dirty, count, ids, dock_on) = {
         let s = state().lock().unwrap();
         (
             s.draft != s.orig || s.autostart != s.autostart_orig,
@@ -1063,10 +1170,14 @@ fn clickable(h: Hit) -> bool {
                 .iter()
                 .map(|b| b.id.clone())
                 .collect::<Vec<_>>(),
+            s.draft.bar.desktop,
         )
     };
     match h {
         Hit::Apply => is_dirty,
+        // Dock 图标大小只在 Dock 模式下有意义：任务栏模式里图标由任务栏厚度
+        // 决定，滑块拖了也不会有任何变化。灰着就得拖不动，不能骗人。
+        Hit::DockSize => dock_on,
         Hit::BoxUp(i) => i > 0,
         Hit::BoxDown(i) => i + 1 < count,
         // 空盒子没有图标可放回桌面，按钮置灰（点下去也不会有任何反应）
@@ -1393,15 +1504,6 @@ fn apply_window_icon(hwnd: HWND) {
     }
 }
 
-/// 页头标题的（top, height）。
-///
-/// 和左侧第一个导航项用同一组值（`DNAV_TOP` / `DNAV - 6`）：两边字号一样、
-/// 矩形一样，文字中心线自然齐平，左栏第一项和右侧标题看着是一条线。
-fn title_box(scale: f32) -> (i32, i32) {
-    let r = |v: f32| (v * scale).round() as i32;
-    (r(DNAV_TOP), r(DNAV) - r(6.0))
-}
-
 fn create_window(scale: f32) -> Result<HWND, String> {
     unsafe {
         let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -1674,15 +1776,6 @@ fn paint(hwnd: HWND) {
         }
         g.fill_rect(c.sx - 1, 0, 1, ch, col.line);
 
-        // —— 页头 ——
-        // 右上角不再自己画 ✕（系统标题栏自带），标题可以一直用到右边距。
-        // 字号和左侧导航项一样是 12（保留粗体），矩形也跟第一个导航项同高，
-        // 两边的文字中心线因此齐平。
-        let title_w = cw - c.cx - r(DPAD);
-        let (ty, th) = title_box(scale);
-        g.font(r(12.0), true);
-        g.text(c.cx, ty, title_w, th, tab.title(), col.fg, Align::Left);
-
         // —— 当前页 ——
         // 内容区裁剪：收纳盒页是整页滚动的，滚出去的半行不能画到页头 / 页脚上。
         // 裁剪矩形用设备坐标（此时视口原点还是 0,0）。
@@ -1699,6 +1792,7 @@ fn paint(hwnd: HWND) {
             Tab::Boxes => paint_boxes(
                 &mut g, &c, &lay, &col, &draft, hover, selected, page, &editing,
             ),
+            Tab::Main => paint_main(&mut g, &c, &lay, &col, &draft, hover),
             Tab::Look => paint_look(&mut g, &c, &lay, &col, &draft, hover),
             Tab::Features => paint_features(&mut g, &c, &lay, &col, &draft, hover, auto_on),
             Tab::About => paint_about(
@@ -1768,13 +1862,15 @@ fn paint_boxes(
     let (top, _bottom) = content_band(c.scale);
 
     if draft.boxes.is_empty() {
+        // 提示画在「+」按钮**下面**：按钮就在内容区顶上，原来提示画在 36 处
+        // 正好和按钮叠在一起（空列表时才看得到，一直没人发现）。
         g.font(r(12.0), false);
         g.text(
             c.cx,
-            top + r(36.0),
+            top + r(DADD_GAP + DADD_H + 14.0),
             c.cr - c.cx,
             r(24.0),
-            "还没有收纳盒。点下面的「+」新建一个。",
+            "还没有收纳盒。点上面的「+」新建一个。",
             col.muted,
             Align::Left,
         );
@@ -1949,68 +2045,156 @@ fn paint_boxes(
             },
         );
     }
+}
 
-    // 主界面模式（和上面的「+」之间留出一段，免得两块黏在一起）
-    let my = hit_rect(lay, Hit::Mode(false)).map(|m| m.top).unwrap_or(0);
-    g.font(r(12.0), false);
-    g.text(
-        c.cx,
-        my - r(DMODE_BTN_Y - DMODE_LABEL_Y),
-        c.cr - c.cx,
-        r(20.0),
-        "主界面模式",
-        col.fg,
-        Align::Left,
-    );
-    for (val, label) in [(false, "任务栏模式"), (true, "桌面模式")] {
-        let Some(mr) = hit_rect(lay, Hit::Mode(val)) else { continue };
-        let active = draft.bar.desktop == val;
-        let hot = hover == Some(Hit::Mode(val));
-        let fill = if active {
-            col.accent
-        } else if hot {
-            theme::mix(col.bg, col.fg, 0.14)
-        } else {
-            theme::mix(col.bg, col.fg, 0.07)
-        };
-        g.fill_round_aa(
-            mr.left,
-            mr.top,
-            mr.right - mr.left,
-            mr.bottom - mr.top,
-            r(7.0),
-            fill,
+/// 「主界面模式」页：主界面模式（含隐藏名称）/ Dock 位置 / Dock 图标大小
+fn paint_main(
+    g: &mut Gfx,
+    c: &Ctx,
+    lay: &Layout,
+    col: &Colors,
+    draft: &config::Config,
+    hover: Option<Hit>,
+) {
+    let r = |v: f32| c.r(v);
+    let dock_on = draft.bar.desktop;
+    let tb_edge = crate::taskbar::edge();
+
+    // —— 主界面模式：任务栏模式 / Dock 模式 / 隐藏盒子名称，三张卡片一行 ——
+    if let Some(m) = hit_rect(lay, Hit::Mode(false)) {
+        group_title(
+            g,
+            c,
+            col,
+            m.top - r(DMAIN_TITLE_TO_CARD) - r(DMAIN_TITLE_H),
+            "主界面模式",
+            true,
         );
-        // 和标题「主界面模式」同为 12px：之前是 11，100% 下和标题差 1px 看着还行，
-        // 到 125% 一取整（15 vs 14）就明显比标题小一圈，像是「字缩了」。
-        g.font(r(12.0), active);
-        let tc = if active {
-            theme::text_on(col.accent)
-        } else {
-            col.fg
+    }
+    for (val, label) in [(false, "任务栏模式"), (true, "Dock 模式")] {
+        let Some(mr) = hit_rect(lay, Hit::Mode(val)) else {
+            continue;
         };
-        g.text(
-            mr.left,
-            mr.top,
-            mr.right - mr.left,
-            mr.bottom - mr.top,
+        draw_option_card(
+            g,
+            c,
+            col,
+            mr,
             label,
-            tc,
-            Align::Center,
+            false,
+            draft.bar.desktop == val,
+            true,
+            hover == Some(Hit::Mode(val)),
+        );
+    }
+    if let Some(mr) = hit_rect(lay, Hit::Switch(Setting::HideLabel)) {
+        draw_option_card(
+            g,
+            c,
+            col,
+            mr,
+            "隐藏盒子名称",
+            true,
+            draft.bar_hide_label,
+            true,
+            hover == Some(Hit::Switch(Setting::HideLabel)),
         );
     }
 
-    // 长条上是否显示盒子名称：只影响任务栏 / 桌面长条，弹窗面板里名字一直显示，
-    // 所以叫「主界面隐藏盒子名称」而不是笼统的「隐藏盒子名称」。
-    draw_switch_row(
-        g,
-        c,
-        lay,
-        col,
-        Hit::Switch(Setting::HideLabel),
-        "主界面隐藏盒子名称",
-        draft.bar_hide_label,
-    );
+    // —— Dock 位置：左 / 底 / 右，三张卡片 ——
+    // 不选 Dock 模式时整块灰掉；Windows 任务栏已经占着的那条边也灰掉 ——
+    // 长条和任务栏挤在同一条边上，两家会互相顶掉。
+    if let Some(m) = hit_rect(lay, Hit::Dock(config::DockSide::Left)) {
+        group_title(
+            g,
+            c,
+            col,
+            m.top - r(DMAIN_TITLE_TO_CARD) - r(DMAIN_TITLE_H),
+            "Dock 位置",
+            dock_on,
+        );
+    }
+    for side in config::DockSide::ALL {
+        let Some(mr) = hit_rect(lay, Hit::Dock(side)) else {
+            continue;
+        };
+        let usable = dock_on && tb_edge != Some(side.edge());
+        draw_option_card(
+            g,
+            c,
+            col,
+            mr,
+            side.label(),
+            false,
+            usable && draft.bar.dock == side,
+            usable,
+            usable && hover == Some(Hit::Dock(side)),
+        );
+    }
+
+    // —— Dock 图标大小：一整条滑块 + 右端当前像素值 ——
+    // 只影响 Dock 模式贴屏幕左/右时的图标（上下贴边是横排，图标由任务栏厚度决定）。
+    if let Some(mr) = hit_rect(lay, Hit::DockSize) {
+        group_title(
+            g,
+            c,
+            col,
+            mr.top - r(DMAIN_TITLE_TO_CARD) - r(DMAIN_TITLE_H),
+            "Dock 图标大小",
+            dock_on,
+        );
+        let (tl, tr) = dock_slider_track(c.cx, c.cr, c.scale);
+        let size = draft.bar.dock_icon_px();
+        let cy = mr.top + (mr.bottom - mr.top) / 2;
+        let th = r(DSLIDER_H).max(2);
+        g.fill_round_aa(
+            tl,
+            cy - th / 2,
+            tr - tl,
+            th,
+            th / 2,
+            theme::mix(col.bg, col.fg, 0.16),
+        );
+        let kx = dock_px_x(size, tl, tr);
+        if kx > tl {
+            g.fill_round_aa(
+                tl,
+                cy - th / 2,
+                kx - tl,
+                th,
+                th / 2,
+                if dock_on {
+                    col.accent
+                } else {
+                    theme::mix(col.bg, col.fg, 0.32)
+                },
+            );
+        }
+        let kd = r(DSLIDER_KNOB);
+        let k = kd / 2;
+        g.fill_round_aa(
+            kx - k,
+            cy - k,
+            kd,
+            kd,
+            k,
+            if dock_on {
+                col.accent
+            } else {
+                theme::mix(col.bg, col.fg, 0.45)
+            },
+        );
+        g.font(r(11.0), false);
+        g.text(
+            tr + r(8.0),
+            mr.top,
+            (c.cr - tr - r(8.0)).max(r(30.0)),
+            mr.bottom - mr.top,
+            &format!("{size}px"),
+            if dock_on { col.fg } else { theme::muted_on(col.bg) },
+            Align::Right,
+        );
+    }
 }
 
 fn paint_look(
@@ -2184,32 +2368,70 @@ fn paint_about(
 ) {
     let r = |v: f32| c.r(v);
 
-    // 和页头那行「关于」同号（17px 粗体）；版本号紧跟在后面，用简介那号的常规字。
-    // 两个字号拼一行：先画大字量出宽度，再偏移一点画小字，竖向错开 5 让基线对齐。
-    g.font(r(17.0), true);
-    g.text(c.cx, r(72.0), c.cr - c.cx, r(30.0), "LightBox", col.fg, Align::Left);
-    let name_w = g.text_w("LightBox");
-    let ver_x = c.cx + name_w + r(12.0);
+    // —— 顶部一块浅色圆角卡片：名称 + 版本号一行、简介一行，都居中 ——
+    // 名称和版本号同一档字（12px 常规），只靠颜色分主次：名称正文色、版本号
+    // 次要色。早先名称是 17px 粗体，比下面那句简介抢眼得多，整块看着像
+    // 「标题 + 别的东西」，用户要的是几行一样大。
+    let card = RECT {
+        left: c.cx,
+        top: r(DABOUT_CARD_TOP),
+        right: c.cr,
+        bottom: r(DABOUT_CARD_TOP) + r(DABOUT_CARD_H),
+    };
+    let rad = r(10.0);
+    g.fill_round_aa(
+        card.left,
+        card.top,
+        card.right - card.left,
+        card.bottom - card.top,
+        rad,
+        col.sunken,
+    );
+    g.stroke_round_aa(
+        card.left,
+        card.top,
+        card.right - card.left,
+        card.bottom - card.top,
+        rad,
+        col.line,
+        1,
+    );
+
     g.font(r(12.0), false);
+    let name = "LightBox";
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let name_w = g.text_w(name);
+    let ver_w = g.text_w(&ver);
+    let gap = r(8.0);
+    let mid = (card.left + card.right) / 2;
+    let x0 = mid - (name_w + gap + ver_w) / 2;
     g.text(
-        ver_x,
-        r(77.0),
-        (c.cr - ver_x).max(r(40.0)),
+        x0,
+        r(DABOUT_NAME_Y),
+        name_w,
         r(20.0),
-        &format!("v{}", env!("CARGO_PKG_VERSION")),
+        name,
+        col.fg,
+        Align::Left,
+    );
+    g.text(
+        x0 + name_w + gap,
+        r(DABOUT_NAME_Y),
+        ver_w,
+        r(20.0),
+        &ver,
         col.muted,
         Align::Left,
     );
-    // 一句简介：整句常规字重，一行放得下
-    g.font(r(12.0), false);
+    // 一句简介：同一档字，下一行，同样居中
     g.text(
-        c.cx,
-        r(104.0),
-        c.cr - c.cx,
+        card.left,
+        r(DABOUT_TAGLINE_Y),
+        card.right - card.left,
         r(20.0),
         ABOUT_TAGLINE,
         col.muted,
-        Align::Left,
+        Align::Center,
     );
 
     // 网址和更新状态共用同一列起点：没有新版本时状态是「已是最新版本」，
@@ -2232,7 +2454,7 @@ fn paint_about(
     let shown_url = ui::ellipsize(ABOUT_ROWS[0].1, tw, |s| g.text_w(s));
     g.text(
         tx,
-        r(166.0),
+        r(DABOUT_ROW1_Y),
         tw,
         r(34.0),
         &shown_url,
@@ -2271,7 +2493,7 @@ fn paint_about(
     let shown = ui::ellipsize(&status, sw, |s| g.text_w(s));
     g.text(
         stx,
-        r(222.0),
+        r(DABOUT_ROW2_Y),
         sw,
         r(34.0),
         &shown,
@@ -2543,6 +2765,141 @@ fn draw_switch_row(
         rect.bottom - rect.top,
         on,
     );
+}
+
+/// 分组小标题（12px 常规）。
+///
+/// `enabled` = false 时整块（标题 + 下面的选项）都灰掉：Dock 那一组在
+/// 任务栏模式下就是这种状态。
+fn group_title(g: &mut Gfx, c: &Ctx, col: &Colors, top: i32, title: &str, enabled: bool) {
+    g.font(c.r(12.0), false);
+    g.text(
+        c.cx,
+        top,
+        (c.cr - c.cx).max(c.r(60.0)),
+        c.r(DMAIN_TITLE_H),
+        title,
+        if enabled {
+            col.fg
+        } else {
+            theme::muted_on(col.bg)
+        },
+        Align::Left,
+    );
+}
+
+/// 一张选项卡片：左边文字、右端一枚圆点（单选）或方框（复选）。
+///
+/// 卡片本身是一圈细边框的浅底圆角矩形，整张都能点 —— 光让人去戳右边那颗
+/// 小圆点太小气。`check` = true 画复选方框，否则画单选框。
+fn draw_option_card(
+    g: &mut Gfx,
+    c: &Ctx,
+    col: &Colors,
+    rect: RECT,
+    title: &str,
+    check: bool,
+    selected: bool,
+    enabled: bool,
+    hot: bool,
+) {
+    let r = |v: f32| c.r(v);
+    let (x, y) = (rect.left, rect.top);
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+
+    // —— 卡片底 + 边框 ——
+    // 禁用时底色几乎和页面融在一起、边框再淡一档，一眼看出这块动不了。
+    let bgc = if enabled {
+        col.sunken
+    } else {
+        theme::mix(col.bg, col.fg, 0.03)
+    };
+    let border = if !enabled {
+        theme::mix(col.bg, col.fg, 0.10)
+    } else if hot {
+        theme::mix(col.accent, col.fg, 0.45)
+    } else {
+        col.line
+    };
+    let rad = r(6.0);
+    g.fill_round_aa(x, y, w, h, rad, bgc);
+    g.stroke_round_aa(x, y, w, h, rad, border, 1);
+
+    // —— 文字 ——
+    let d = r(18.0);
+    let pad = r(12.0);
+    let th = r(20.0);
+    let ty = y + (h - th) / 2;
+    let tw = (w - pad * 2 - d - r(6.0)).max(r(20.0));
+    let tc = if !enabled {
+        theme::muted_on(col.bg)
+    } else if hot {
+        col.accent
+    } else {
+        col.fg
+    };
+    g.font(r(12.0), false);
+    g.text(x + pad, ty, tw, th, title, tc, Align::Left);
+
+    // —— 控件 ——
+    let cx = rect.right - pad - d;
+    let cy = rect.top + (h - d) / 2;
+    if check {
+        let brad = r(4.0).max(2);
+        if selected {
+            g.fill_round_aa(cx, cy, d, d, brad, col.accent);
+            // 对勾的两段：比例按 18px 方框定，随边长等比走
+            let p = |fx: f32, fy: f32| {
+                (
+                    cx + (d as f32 * fx).round() as i32,
+                    cy + (d as f32 * fy).round() as i32,
+                )
+            };
+            let (a, b, e) = (p(0.26, 0.52), p(0.44, 0.70), p(0.76, 0.32));
+            let t = r(2.0).max(2);
+            g.line_aa(a.0, a.1, b.0, b.1, theme::SNOW, t);
+            g.line_aa(b.0, b.1, e.0, e.1, theme::SNOW, t);
+        } else {
+            g.fill_round_aa(cx, cy, d, d, brad, theme::mix(col.bg, col.fg, 0.05));
+            let bd = if hot {
+                theme::mix(col.accent, col.fg, 0.40)
+            } else {
+                theme::mix(col.bg, col.fg, 0.34)
+            };
+            g.stroke_round_aa(cx, cy, d, d, brad, bd, r(2.0).max(1));
+        }
+        return;
+    }
+
+    // 圆环一直画：没选是灰环，选了是强调色环 + 中间一颗实心点
+    // （不是「实心圆 + 白点」—— 浅底上那样子更像开关，不像单选框）
+    let ring = if selected && enabled {
+        col.accent
+    } else if !enabled {
+        theme::mix(col.bg, col.fg, 0.18)
+    } else if hot {
+        theme::mix(col.accent, col.fg, 0.40)
+    } else {
+        theme::mix(col.bg, col.fg, 0.40)
+    };
+    // 圆环和圆点都走超采样光栅（`ui::Gfx::stroke_ring_aa`）：
+    // 18px 的圆按像素中心算覆盖率会长成八边形，中间那颗 8px 的点更明显，
+    // 用户看到的就是「中间有毛刺、不是正圆」。
+    g.stroke_ring_aa(cx, cy, d, ring, r(2.0).max(1));
+    if selected {
+        let dot = r(8.0);
+        let off = (d - dot) / 2;
+        g.fill_disc_aa(
+            cx + off,
+            cy + off,
+            dot,
+            if enabled {
+                col.accent
+            } else {
+                theme::mix(col.bg, col.fg, 0.28)
+            },
+        );
+    }
 }
 
 /// 按钮：0 = 禁用，1 = 次要，2 = 主要（强调色）
@@ -2885,8 +3242,47 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
         Hit::Switch(setting) => toggle_switch(setting),
         Hit::Mode(desktop_mode) => {
-            state().lock().unwrap().draft.bar.desktop = desktop_mode;
+            // 切到 Dock 模式时，上次选的那条边可能正被任务栏占着 → 换一条能用的；
+            // 换过边要回中间，不然会带着旧边上的偏移贴到新边上
+            let mut bar = state().lock().unwrap().draft.bar.clone();
+            let before = bar.dock;
+            bar.desktop = desktop_mode;
+            normalize_dock(&mut bar);
+            let changed = bar.dock != before;
+            let mut s = state().lock().unwrap();
+            s.draft.bar.desktop = desktop_mode;
+            s.draft.bar.dock = bar.dock;
+            if changed {
+                s.draft.bar.x = 0;
+                s.draft.bar.y = 0;
+            }
+            drop(s);
             repaint();
+        }
+        Hit::Dock(side) => {
+            // 灰色项点了不生效：任务栏占着那条边，选了也是冲突
+            let on = state().lock().unwrap().draft.bar.desktop;
+            if !on || crate::taskbar::edge() == Some(side.edge()) {
+                return;
+            }
+            {
+                let mut s = state().lock().unwrap();
+                if s.draft.bar.dock != side {
+                    s.draft.bar.dock = side;
+                    // 换边回中间：旧边上的偏移换到新边没有意义
+                    s.draft.bar.x = 0;
+                    s.draft.bar.y = 0;
+                }
+            }
+            repaint();
+        }
+        Hit::DockSize => {
+            // 按下即定位，之后按住横移连续调（松手在 on_mouse_up 里收尾）
+            state().lock().unwrap().size_drag = true;
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            set_dock_size(x, scale);
         }
         Hit::OpenDir => {
             let dir = config::root_dir();
@@ -2915,9 +3311,10 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
 fn on_mouse_up() {
     let was_dragging = {
         let mut s = state().lock().unwrap();
-        let d = s.drag_win.is_some() || s.scroll_drag.is_some();
+        let d = s.drag_win.is_some() || s.scroll_drag.is_some() || s.size_drag;
         s.drag_win = None;
         s.scroll_drag = None;
+        s.size_drag = false;
         d
     };
     unsafe {
@@ -2933,6 +3330,12 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 
     if state().lock().unwrap().scroll_drag.is_some() {
         drag_scroll_to(y, scale);
+        return;
+    }
+
+    // 按住滑块横移 = 连续调 Dock 图标大小
+    if state().lock().unwrap().size_drag {
+        set_dock_size(x, scale);
         return;
     }
 
@@ -3040,7 +3443,7 @@ fn max_page(scale: f32, count: usize) -> i32 {
     let (ctop, cbot) = content_band(scale);
     let view = cbot - ctop;
     let content_h = count as i32 * (DROW_H * scale).round() as i32
-        + (DBLOCK_H * scale).round() as i32;
+        + (DADD_BLOCK_H * scale).round() as i32;
     (content_h - view).max(0)
 }
 
@@ -3236,6 +3639,29 @@ fn start_scroll_drag(hwnd: HWND, y: i32) {
         let _ = SetCapture(hwnd);
     }
     repaint();
+}
+
+/// 按鼠标横坐标设定 Dock 图标大小（按下与拖动共用）
+fn set_dock_size(x: i32, scale: f32) {
+    let r = |v: f32| (v * scale).round() as i32;
+    let (tl, tr) = dock_slider_track(r(DSIDEBAR) + r(DPAD), r(DW) - r(DPAD), scale);
+    let size = dock_px_at(x, tl, tr);
+    let changed = {
+        let mut s = state().lock().unwrap();
+        // 不在 Dock 模式就别改：滑块是灰的（`clickable` 已经挡了一道，这里兜底）
+        if !s.draft.bar.desktop {
+            return;
+        }
+        if s.draft.bar.dock_icon == size {
+            false
+        } else {
+            s.draft.bar.dock_icon = size;
+            true
+        }
+    };
+    if changed {
+        repaint();
+    }
 }
 
 /// 拖滚动条：手柄顶部跟手，换算回整页位移
@@ -3494,11 +3920,18 @@ fn apply_changes() {
             next.bar.scroll = live.bar.scroll;
         }
     }
-    // 刚切到桌面模式：清掉旧坐标，让长条落到默认位置（任务栏上边缘、屏幕中间）
+    // 刚切到 Dock 模式：清掉旧坐标，让长条落到默认位置（选中的那条边、居中）
     if switched_desktop && next.bar.desktop {
         next.bar.x = 0;
         next.bar.y = 0;
     }
+    if next.bar.dock != orig.bar.dock {
+        next.bar.x = 0;
+        next.bar.y = 0;
+    }
+    // 选的边和任务栏撞了：落盘前纠正到能用的那条（设置页里那项是灰的，
+    // 正常点不到，这里兜住「配置是旧版留下的 / 任务栏刚被挪走」两种情形）
+    normalize_dock(&mut next.bar);
     if auto != auto_orig {
         match autostart::set(auto) {
             Ok(()) => log::info(&format!("开机自启已{}", if auto { "打开" } else { "关闭" })),
@@ -3556,16 +3989,30 @@ mod tests {
         hit_rect(lay, h).expect("命中区应该存在")
     }
 
-    /// 页头标题和左侧第一个导航项同高同 y（字号都 12，标题保留粗体）
+    /// 五个导航项都在侧栏里，顺序固定：收纳盒管理 → 主界面模式 → 外观 → 功能设置 → 关于
     #[test]
-    fn 页头标题与第一个导航项齐平() {
+    fn 导航项顺序与数量() {
+        assert_eq!(TABS.len(), 5);
+        assert_eq!(TABS[0].label(), "收纳盒管理");
+        assert_eq!(TABS[1].label(), "主界面模式");
         let lay = layout(1.0, Tab::Boxes, 1, 0, false);
-        let nav = hit(&lay, Hit::Nav(Tab::Boxes));
-        let (ty, th) = title_box(1.0);
-        assert_eq!(ty, nav.top);
-        assert_eq!(th, nav.bottom - nav.top);
-        // 内容区顶离标题下沿只留 12
-        assert_eq!(DCONTENT_TOP as i32 - (ty + th), 12);
+        let mut last_bottom = 0;
+        for t in TABS {
+            let nr = hit(&lay, Hit::Nav(t));
+            assert_eq!(nr.left, 10);
+            assert!(nr.top >= last_bottom, "导航项重叠");
+            assert!(nr.bottom < 560 - DFOOT as i32, "导航项越过页脚");
+            last_bottom = nr.bottom;
+        }
+    }
+
+    /// 页头标题已去掉：内容区顶上方不留标题占位，直接给内容
+    #[test]
+    fn 内容区顶紧贴窗口顶部留白() {
+        assert!(DCONTENT_TOP <= DNAV_TOP + 20.0);
+        let lay = layout(1.0, Tab::Main, 3, 0, false);
+        let m = hit(&lay, Hit::Mode(false));
+        assert_eq!(m.top, DCONTENT_TOP as i32 + DMAIN_MODE_CARDS as i32);
     }
 
     /// 内容区顶到页头副标题下面 20 —— 原来空了一大块
@@ -3577,35 +4024,204 @@ mod tests {
         assert_eq!(lay.rows[1].top - lay.rows[0].top, DROW_H as i32);
     }
 
-    /// 5 个盒子刚好一屏放完：不出现滚动条，最后一块设置也不越过页脚线
+    /// 界面配置挪走后，列表一屏能放下的盒子数明显变多：
+    /// 9 个（列表 + 新建按钮）刚好不用滚动，10 个起出现滚动条。
     #[test]
-    fn 五个盒子不用滚动() {
-        let lay = layout(1.0, Tab::Boxes, 5, 0, false);
+    fn 九个盒子不用滚动() {
+        let lay = layout(1.0, Tab::Boxes, 9, 0, false);
         assert!(lay.scrollbar.is_none());
         let (ctop, cbot) = content_band(1.0);
-        let y0 = ctop + 5 * DROW_H as i32;
-        let desc_bottom = y0 + DBLOCK_H as i32;
-        assert!(desc_bottom <= cbot, "说明文字越过了页脚线：{desc_bottom} > {cbot}");
+        let y0 = ctop + 9 * DROW_H as i32;
+        let add_bottom = y0 + DADD_BLOCK_H as i32;
+        assert!(add_bottom <= cbot, "新建按钮越过了页脚线：{add_bottom} > {cbot}");
+        assert!(layout(1.0, Tab::Boxes, 10, 0, false).scrollbar.is_some());
     }
 
     /// 6 个盒子开始整页滚动，滚动位移直接作用在行位置上
     #[test]
-    fn 六个盒子出现滚动条且能滚动() {
-        let lay = layout(1.0, Tab::Boxes, 6, 0, false);
+    fn 盒子多了出现滚动条且能滚动() {
+        let lay = layout(1.0, Tab::Boxes, 12, 0, false);
         assert!(lay.scrollbar.is_some());
-        let lay2 = layout(1.0, Tab::Boxes, 6, 20, false);
+        let lay2 = layout(1.0, Tab::Boxes, 12, 20, false);
         assert_eq!(lay2.rows[0].top, lay.rows[0].top - 20);
-        assert_eq!(max_page(1.0, 6), 6 * DROW_H as i32 + DBLOCK_H as i32 - {
+        assert_eq!(max_page(1.0, 12), 12 * DROW_H as i32 + DADD_BLOCK_H as i32 - {
             let (a, b) = content_band(1.0);
             b - a
         });
-        assert_eq!(max_page(1.0, 5), 0);
+        assert_eq!(max_page(1.0, 3), 0);
+    }
+
+    /// 主界面模式页：三块内容从上到下排开，同类选项横着摆三张等宽卡片
+    #[test]
+    fn 主界面模式页卡片横排() {
+        let lay = layout(1.0, Tab::Main, 3, 0, false);
+        let m1 = hit(&lay, Hit::Mode(false));
+        let m2 = hit(&lay, Hit::Mode(true));
+        let hide = hit(&lay, Hit::Switch(Setting::HideLabel));
+        let d1 = hit(&lay, Hit::Dock(config::DockSide::Left));
+        let d2 = hit(&lay, Hit::Dock(config::DockSide::Bottom));
+        let d3 = hit(&lay, Hit::Dock(config::DockSide::Right));
+        let size = hit(&lay, Hit::DockSize);
+
+        // 同一行三张：左 → 中 → 右，等高、同顶，宽度一致，间隙都是 16
+        for (a, b) in [(m1, m2), (m2, hide), (d1, d2), (d2, d3)] {
+            assert_eq!(a.top, b.top, "同一行的卡片没对齐");
+            assert_eq!(a.bottom, b.bottom);
+            assert_eq!(a.right - a.left, b.right - b.left, "卡片不等宽");
+            assert_eq!(b.left - a.right, DMAIN_CARD_GAP as i32);
+        }
+        assert!(m1.left < m2.left && m2.left < hide.left, "顺序必须是 左 → 中 → 右");
+        assert_eq!(m1.left, 182);
+        assert_eq!(hide.right, 658);
+
+        // 两行卡片之间的空白 = 22 空隙 + 20 标题带 + 6
+        assert_eq!(
+            d1.top - m1.bottom,
+            (DMAIN_BLOCK_GAP + DMAIN_TITLE_H + DMAIN_TITLE_TO_CARD) as i32
+        );
+        // 块间空白要明显大于卡片之间的 16
+        assert!(d1.top - m1.bottom > DMAIN_CARD_GAP as i32);
+
+        // 卡片 44 高：能塞下 12px 文字 + 18 的控件，控件上下也不顶边
+        assert_eq!(m1.bottom - m1.top, DMAIN_CARD_H as i32);
+        assert!(DMAIN_CARD_H >= 40.0);
+
+        // 全都在内容区里；固定内容，不该出现滚动条
+        let (ctop, cbot) = content_band(1.0);
+        assert_eq!(m1.top, ctop + DMAIN_MODE_CARDS as i32);
+        assert!(size.bottom <= cbot, "滑块越过了页脚线：{} > {cbot}", size.bottom);
+        assert!(lay.scrollbar.is_none());
+
+        // 高 DPI 下同样不越界（四舍五入会让每行多 1px，攒起来不能顶到页脚）
+        for sc in [1.25, 1.5, 1.75, 2.0] {
+            let l = layout(sc, Tab::Main, 3, 0, false);
+            let (_, b) = content_band(sc);
+            let last = hit(&l, Hit::DockSize);
+            assert!(last.bottom <= b, "{sc} 倍屏下滑块越界：{} > {b}", last.bottom);
+            // 三张卡片仍然等宽、不互相压住
+            let a = hit(&l, Hit::Mode(false));
+            let m = hit(&l, Hit::Mode(true));
+            let e = hit(&l, Hit::Switch(Setting::HideLabel));
+            assert!(a.right < m.left && m.right < e.left, "{sc} 倍屏下卡片压在一起");
+            assert!((a.right - a.left) > 0);
+        }
+    }
+
+    /// Dock 图标大小的滑块只在 Dock 模式下可拖：任务栏模式里图标大小由
+    /// 任务栏厚度决定，滑块是灰的，拖了不该有任何反应。
+    #[test]
+    fn 任务栏模式下dock图标滑块点不动() {
+        {
+            let mut st = state().lock().unwrap();
+            st.draft.bar.desktop = false;
+        }
+        assert!(!clickable(Hit::DockSize), "任务栏模式下滑块必须灰着");
+        {
+            let mut st = state().lock().unwrap();
+            st.draft.bar.desktop = true;
+        }
+        assert!(clickable(Hit::DockSize), "Dock 模式下滑块要能拖");
+        {
+            let mut st = state().lock().unwrap();
+            st.draft.bar.desktop = false;
+        }
+    }
+
+    /// 关于页顶部卡片 / 两个按钮 / 更新说明框自上而下，互相不压
+    #[test]
+    fn 关于页自上而下不重叠() {
+        let lay = layout(1.0, Tab::About, 3, 0, false);
+        let link = hit(&lay, Hit::OpenLink);
+        let upd = hit(&lay, Hit::CheckUpdate);
+        let card_bottom = DABOUT_CARD_TOP as i32 + DABOUT_CARD_H as i32;
+        assert!(card_bottom <= link.top, "卡片压住了「开源链接」");
+        assert!(link.bottom <= upd.top, "两个按钮叠在一起");
+        // 更新说明框顶要在「检查更新」下面，别顶着按钮
+        assert!(
+            DNOTES_TOP as i32 >= upd.bottom,
+            "更新说明框顶 {} 压住了按钮底 {}",
+            DNOTES_TOP,
+            upd.bottom
+        );
+        // 说明框底不越过内容区下沿
+        let (_, cbot) = content_band(1.0);
+        assert!(DNOTES_BOTTOM as i32 <= cbot, "更新说明框越过了内容区下沿");
+        // 说明框顶部下移后仍放得下 3 行以上内容
+        assert!(notes_visible(1.0) >= 3);
+    }
+
+    /// 关于页的底座和更新说明框在纵向上是重叠的（370..448），所以两者必须互斥：
+    /// 有更新说明时不画、也不登记底座的命中区
+    #[test]
+    fn 底座与更新说明互斥() {
+        let (_, cbot) = content_band(1.0);
+        let logo_top = cbot - DLOGO_LIFT as i32 - DLOGO as i32;
+        assert!(
+            logo_top < DNOTES_BOTTOM as i32,
+            "两者已经不再重叠，互斥逻辑可以简化"
+        );
+        let with_update = layout(1.0, Tab::About, 3, 0, true);
+        assert!(with_update.hits.iter().all(|(h, _)| *h != Hit::LogoBox));
+        let without = layout(1.0, Tab::About, 3, 0, false);
+        assert!(without.hits.iter().any(|(h, _)| *h == Hit::LogoBox));
+    }
+
+    /// 收纳盒管理页只剩列表和新建：不该再有主界面模式 / Dock / 弹窗那些命中区
+    #[test]
+    fn 收纳盒管理页只剩列表与新建() {
+        let lay = layout(1.0, Tab::Boxes, 3, 0, false);
+        for h in [
+            Hit::Mode(false),
+            Hit::Mode(true),
+            Hit::Dock(config::DockSide::Left),
+            Hit::DockSize,
+            Hit::Switch(Setting::HideLabel),
+        ] {
+            assert!(hit_rect(&lay, h).is_none(), "{h:?} 不该出现在收纳盒管理页");
+        }
+        assert!(hit_rect(&lay, Hit::NewBox).is_some());
+    }
+
+    /// Dock 图标大小的滑块：两端就是配置给的像素范围，中间线性，越界夹住
+    #[test]
+    fn dock图标滑块映射() {
+        let (tl, tr) = dock_slider_track(120, 600, 1.0);
+        assert_eq!(dock_px_at(tl, tl, tr), config::DOCK_ICON_MIN);
+        assert_eq!(dock_px_at(tr, tl, tr), config::DOCK_ICON_MAX);
+        // 越界（拖到轨道外面）不会跑出范围
+        assert_eq!(dock_px_at(tl - 200, tl, tr), config::DOCK_ICON_MIN);
+        assert_eq!(dock_px_at(tr + 200, tl, tr), config::DOCK_ICON_MAX);
+        // 反算：像素 → x → 像素，原样回来
+        for px in [16, 24, 32, 40, 48, 64] {
+            assert_eq!(dock_px_at(dock_px_x(px, tl, tr), tl, tr), px);
+        }
+        // 轨道够长时每一像素都能点到（不会几像素才挪一格）
+        assert!(tr - tl > (config::DOCK_ICON_MAX - config::DOCK_ICON_MIN) as i32);
+        // 默认值在范围内
+        let mid = dock_px_x(config::DOCK_ICON_DEFAULT, tl, tr);
+        assert!(mid > tl && mid < tr);
+    }
+
+    /// Dock 位置：三项从左到右依次是「左侧 / 底部 / 右侧」，都在内容列里
+    #[test]
+    fn dock三项横向顺序固定() {
+        let lay = layout(1.0, Tab::Main, 3, 0, false);
+        let l = hit(&lay, Hit::Dock(config::DockSide::Left));
+        let b = hit(&lay, Hit::Dock(config::DockSide::Bottom));
+        let r = hit(&lay, Hit::Dock(config::DockSide::Right));
+        assert!(l.left < b.left && b.left < r.left, "顺序必须是 左 → 底 → 右");
+        assert_eq!(l.top, r.top);
+        // 都在内容列内
+        assert!(l.left >= 182, "越过了内容列左边：{}", l.left);
+        assert!(r.right <= 658, "越过了内容列右边：{}", r.right);
+        // 和上面「隐藏盒子名称」不重叠
+        let hide = hit(&lay, Hit::Switch(Setting::HideLabel));
+        assert!(hide.bottom <= l.top, "Dock 行压住了隐藏名称那一行");
     }
 
     /// 「+」紧贴最后一行（中间只留 DADD_GAP），不再是原来那一大块空白
     #[test]
-    fn 加号按钮紧跟最后一行() {
-        let lay = layout(1.0, Tab::Boxes, 3, 0, false);
+    fn 加号按钮紧跟最后一行() {        let lay = layout(1.0, Tab::Boxes, 3, 0, false);
         let last = *lay.rows.last().unwrap();
         let add = hit(&lay, Hit::NewBox);
         assert_eq!(add.top - last.bottom, 4 + DADD_GAP as i32);

@@ -777,6 +777,41 @@ pub struct Text {
     pub w: i32,
     /// 文字实际占的高
     pub h: i32,
+    /// 墨迹在位图里的左右边界（含两端）
+    ///
+    /// 排版要「看起来居中」只能用这个，不能用 `w`：`GetTextExtentPoint32W`
+    /// 对中文会多报一截尾宽（12px 的「系统」量出 33px，实际墨迹只有 26px，
+    /// 多出来的全在右边），按 `w` 居中就会整体偏左 3~4 像素 ——
+    /// 就是竖排长条里名字偏左的根因。
+    pub ink_l: i32,
+    pub ink_r: i32,
+}
+
+impl Text {
+    /// 墨迹宽度（≥1）
+    pub fn ink_w(&self) -> i32 {
+        (self.ink_r - self.ink_l + 1).max(1)
+    }
+}
+
+/// 扫一遍覆盖率，取墨迹的左右边界；整张都空就退回 `0..w-1`
+fn ink_bounds(bmp: &TextBitmap) -> (i32, i32) {
+    /// 低于这个覆盖率的算抗锯齿的余烟，不算字
+    const MIN: u8 = 16;
+    let (mut l, mut r) = (i32::MAX, -1);
+    for y in 0..bmp.h {
+        for x in 0..bmp.w {
+            if bmp.coverage[(y * bmp.w + x) as usize] > MIN {
+                l = l.min(x);
+                r = r.max(x);
+            }
+        }
+    }
+    if r < l {
+        (0, (bmp.w - 1).max(0))
+    } else {
+        (l, r)
+    }
 }
 
 static TEXT_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Text>>> =
@@ -811,7 +846,8 @@ pub fn text(text: &str, px: i32, bold: bool) -> Option<Text> {
     cached_text(key, || {
         let bmp = render_text(text, px, bold)?;
         let (w, h) = measure_text(text, px, bold);
-        Some(Text { bmp, w, h })
+        let (ink_l, ink_r) = ink_bounds(&bmp);
+        Some(Text { bmp, w, h, ink_l, ink_r })
     })
 }
 
@@ -829,7 +865,8 @@ pub fn bar_text(text: &str, px: i32) -> Option<Text> {
     }
     let bmp = render_text_w(text, px, BAR_FONT_WEIGHT, BAR_FONT_FAMILY)?;
     let (w, h) = measure_text_w(text, px, BAR_FONT_WEIGHT, BAR_FONT_FAMILY);
-    let out = Text { bmp, w, h };
+    let (ink_l, ink_r) = ink_bounds(&bmp);
+    let out = Text { bmp, w, h, ink_l, ink_r };
     let mut guard = TEXT_CACHE.lock().unwrap();
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
     if map.len() > 256 {

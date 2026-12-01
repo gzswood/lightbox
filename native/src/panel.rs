@@ -24,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, HC_ACTION, HHOOK, HTCLIENT, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT,
     MA_NOACTIVATE, MSLLHOOKSTRUCT, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WNDCLASSW, HWND_NOTOPMOST, HWND_TOPMOST,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_SYSKEYDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WNDCLASSW, HWND_NOTOPMOST, HWND_TOPMOST,
 };
 
 use crate::app::app;
@@ -291,9 +291,10 @@ struct PanelState {
     rows: usize,
     /// 打开面板时长条所在的屏幕矩形（图标增减后要重新排版）
     bar_rect: RECT,
-    /// 打开面板那个分段在长条里的横向位置和宽度（面板要对准它居中）
-    seg_x: i32,
-    seg_w: i32,
+    /// 打开面板那个分段在长条里的矩形（面板要对准它，从它旁边展开）
+    seg_rect: RECT,
+    /// 长条当时贴着哪条屏幕边（决定面板往哪个方向弹）
+    edge: Option<crate::geom::Edge>,
     origin: POINT,
     win_w: i32,
     win_h: i32,
@@ -341,8 +342,8 @@ fn state() -> &'static Mutex<PanelState> {
             cols: 1,
             rows: 1,
             bar_rect: RECT::default(),
-            seg_x: 0,
-            seg_w: 0,
+            seg_rect: RECT::default(),
+            edge: None,
             origin: POINT::default(),
             win_w: 0,
             win_h: 0,
@@ -450,28 +451,52 @@ fn grid_size(n: usize, avail_h: i32) -> (usize, usize, i32, i32) {
 
 /// 面板摆哪：水平对准分段中心；垂直优先在长条**正上方**，留一个小间隙，
 /// 上面放不下才翻到下方，两边都不许盖住长条本身。
-fn place(seg_x: i32, seg_w: i32, bar: &RECT, win_w: i32, win_h: i32, work: &RECT) -> (i32, i32) {
-    let mut x = bar.left + seg_x + seg_w / 2 - win_w / 2;
-    if x + win_w > work.right {
-        x = work.right - win_w;
-    }
-    if x < work.left {
-        x = work.left;
-    }
+/// 面板该摆在哪儿：贴着长条、对准被点的那个分段。
+///
+/// - 长条在底部 / 浮在桌面：优先摆在长条**上面**（下面是任务栏），放不下再放下边；
+/// - 长条在顶部：摆在下边；
+/// - 长条在左侧 / 右侧（竖条）：从侧面弹出去，纵向对准那个分段。
+fn place(
+    seg: &RECT,
+    bar: &RECT,
+    win_w: i32,
+    win_h: i32,
+    work: &RECT,
+    edge: Option<crate::geom::Edge>,
+) -> (i32, i32) {
+    use crate::geom::Edge;
     let g = px(D_BAR_GAP);
-    let above = bar.top - g - win_h;
-    let below = bar.bottom + g;
-    let mut y = if above >= work.top {
-        above
-    } else if below + win_h <= work.bottom {
-        below
-    } else {
-        (work.bottom - win_h).max(work.top)
-    };
-    if y + win_h > work.bottom {
-        y = (work.bottom - win_h).max(work.top);
+    let seg_cy = bar.top + seg.top + seg.bottom / 2;
+    let seg_cx = bar.left + seg.left + seg.right / 2;
+    let clamp_y = |y: i32| y.clamp(work.top, (work.bottom - win_h).max(work.top));
+    let clamp_x = |x: i32| x.clamp(work.left, (work.right - win_w).max(work.left));
+
+    match edge {
+        Some(Edge::Left) => (clamp_x(bar.right + g), clamp_y(seg_cy - win_h / 2)),
+        Some(Edge::Right) => (clamp_x(bar.left - g - win_w), clamp_y(seg_cy - win_h / 2)),
+        Some(Edge::Top) => (
+            clamp_x(seg_cx - win_w / 2),
+            clamp_y(bar.bottom + g),
+        ),
+        // 底部 / 浮在桌面：上面的老逻辑（上面优先，其次下面）
+        _ => {
+            let mut x = clamp_x(seg_cx - win_w / 2);
+            let above = bar.top - g - win_h;
+            let below = bar.bottom + g;
+            let mut y = if above >= work.top {
+                above
+            } else if below + win_h <= work.bottom {
+                below
+            } else {
+                (work.bottom - win_h).max(work.top)
+            };
+            if y + win_h > work.bottom {
+                y = (work.bottom - win_h).max(work.top);
+            }
+            x = x.max(work.left);
+            (x, y)
+        }
     }
-    (x, y)
 }
 
 /// Ctrl 键按着吗
@@ -1024,10 +1049,10 @@ fn on_right_click(x: i32, y: i32) {
     }
 }
 
-/// 打开某个盒子的面板。`seg_x` / `seg_w` 是被点分段在长条里的横向位置和宽度，
-/// 面板以它为中心左右展开，并优先出现在长条**正上方**（和任务栏上沿留个小间隙）；
-/// 上方放不下才翻到长条下方，两边都不许盖住长条本身。
-pub fn open(box_id: &str, seg_x: i32, seg_w: i32, bar: &RECT) {
+/// 打开某个盒子的面板。`seg` 是被点分段在长条里的矩形，`edge` 是长条贴着的
+/// 屏幕边 —— 面板以它为中心展开，并优先出现在长条**外侧**（横条朝上、竖条朝侧），
+/// 那里放不下才翻到另一边，两边都不许盖住长条本身。
+pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge>) {
     let cfg = app().cfg.lock().unwrap().clone();
     let Some(b) = cfg.boxes.iter().find(|b| b.id == box_id) else {
         log::info(&format!("panel::open: 找不到盒子 id={box_id}"));
@@ -1047,12 +1072,15 @@ pub fn open(box_id: &str, seg_x: i32, seg_w: i32, bar: &RECT) {
     close();
 
     let n = items.len();
-    let anchor_x = bar.left + seg_x + seg_w / 2;
-    let mon = geom::work_area_at(anchor_x, bar.bottom);
+    let anchor = POINT {
+        x: bar.left + seg.left + seg.right / 2,
+        y: bar.top + seg.top + seg.bottom / 2,
+    };
+    let mon = geom::work_area_at(anchor.x, anchor.y);
     // 面板的尺寸跟着长条所在显示器的缩放走
     set_scale(mon.scale as f32 / 96.0);
     let (cols, rows, win_w, win_h) = grid_size(n, mon.work_height() - 40);
-    let (x, y) = place(seg_x, seg_w, bar, win_w, win_h, &mon.work);
+    let (x, y) = place(seg, bar, win_w, win_h, &mon.work, edge);
 
     let hwnd = match create_window() {
         Ok(h) => h,
@@ -1077,8 +1105,8 @@ pub fn open(box_id: &str, seg_x: i32, seg_w: i32, bar: &RECT) {
         s.cols = cols;
         s.rows = rows;
         s.bar_rect = *bar;
-        s.seg_x = seg_x;
-        s.seg_w = seg_w;
+        s.seg_rect = *seg;
+        s.edge = edge;
         s.origin = POINT { x, y };
         s.win_w = win_w;
         s.win_h = win_h;
@@ -1881,14 +1909,14 @@ pub fn reload() {
             .map(|b| b.order.clone())
             .unwrap_or_default()
     };
-    let (hwnd, id, bar, seg_x, seg_w) = {
+    let (hwnd, id, bar, seg, edge) = {
         let s = state().lock().unwrap();
         (
             s.hwnd,
             s.box_id.clone(),
             s.bar_rect,
-            s.seg_x,
-            s.seg_w,
+            s.seg_rect,
+            s.edge,
         )
     };
     let Some(h) = hwnd else { return };
@@ -1904,9 +1932,12 @@ pub fn reload() {
         }
     }
     // 图标增减之后列数/行数会变，面板要重新排一遍
-    let mon = geom::work_area_at(bar.left + seg_x + seg_w / 2, bar.bottom);
+    let mon = geom::work_area_at(
+        bar.left + seg.left + seg.right / 2,
+        bar.top + seg.top + seg.bottom / 2,
+    );
     let (cols, rows, win_w, win_h) = grid_size(items.len(), mon.work_height() - 40);
-    let (x, y) = place(seg_x, seg_w, &bar, win_w, win_h, &mon.work);
+    let (x, y) = place(&seg, &bar, win_w, win_h, &mon.work, edge);
     {
         let mut s = state().lock().unwrap();
         s.items = items;

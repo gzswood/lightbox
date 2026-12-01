@@ -160,6 +160,8 @@ fn check_taskbar_restart() {
             log::info("任务栏换了窗口（资源管理器重启过）：补托盘图标、重挂长条");
             TRAY_PENDING.store(true, Ordering::Relaxed);
             TRAY_TRIES.store(0, Ordering::Relaxed);
+            // 外壳重启后把 AppBar 登记全忘了：标脏，下一轮重排重新 ABM_NEW
+            crate::appbar::invalidate();
             crate::bar::revive();
         }
     }
@@ -362,6 +364,9 @@ pub fn run() {
 /// 退出时收拾干净（托盘图标、窗口）
 pub fn shutdown() {
     app().running.store(false, Ordering::Relaxed);
+    // 底部预留带先还给系统：进程没了之后这条空白虽然会被系统回收，
+    // 但外壳有时会拖一会儿，用户会看到屏幕底下缺一条
+    crate::appbar::release();
     // 先删托盘图标：Tray 的 Drop 里会 Shell_NotifyIcon(NIM_DELETE)。
     // 它挂在 static OnceLock 里，进程退出不会自动 drop；而图标挂在宿主窗口上，
     // 窗口销毁后就没有收尾机会了 —— 所以必须在这里手动取出来释放。

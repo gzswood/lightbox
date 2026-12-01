@@ -12,7 +12,7 @@
 
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, GetCharWidth32W, GetStockObject,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, GetCharWidth32W, GetStockObject,
     GetTextExtentPoint32W, GetTextMetricsW, MoveToEx, Polygon, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
     DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HGDIOBJ, NULL_BRUSH,
@@ -354,6 +354,78 @@ impl Gfx {
         }
     }
 
+    /// 抗锯齿实心圆：外接框 (x, y, d, d)，圆心就是框心。
+    ///
+    /// 为什么不用 `fill_round_aa`：那个按**像素中心**算到边界的距离，命中就
+    /// 算满覆盖。半径 4 的圆里，中心距 3.6 的像素直接涂满，轮廓于是走成
+    /// 八边形 —— 单选框中间那颗七八像素的点看着就毛糙、不像圆。这里每像素
+    /// 取 4×4 个采样点，覆盖率是真实面积比，小圆也是圆的。
+    pub fn fill_disc_aa(&self, x: i32, y: i32, d: i32, c: (u8, u8, u8)) {
+        self.disc_aa(x, y, d, c, None);
+    }
+
+    /// 抗锯齿圆环：外接框 (x, y, d, d)，`t` 像素宽的一圈。
+    pub fn stroke_ring_aa(&self, x: i32, y: i32, d: i32, c: (u8, u8, u8), t: i32) {
+        if t <= 0 {
+            return;
+        }
+        self.disc_aa(x, y, d, c, Some(t as f32));
+    }
+
+    /// 实心圆 / 圆环共用的超采样光栅化。`ring = Some(t)` 时只画 [R-t, R] 这一圈。
+    fn disc_aa(&self, x: i32, y: i32, d: i32, c: (u8, u8, u8), ring: Option<f32>) {
+        let Some(s) = self.surface else {
+            // 没有像素通道时退回 GDI：整圆用椭圆，圆环用粗笔描边（形状对、边缘有锯齿）
+            unsafe {
+                let brush = CreateSolidBrush(colorref(c.0, c.1, c.2));
+                let old = SelectObject(self.hdc, HGDIOBJ(brush.0));
+                let _ = Ellipse(self.hdc, x, y, x + d, y + d);
+                SelectObject(self.hdc, old);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            return;
+        };
+        if d <= 0 {
+            return;
+        }
+        let y = y + self.vp_y;
+        let cx = x as f32 + d as f32 * 0.5;
+        let cy = y as f32 + d as f32 * 0.5;
+        let rad = d as f32 * 0.5;
+        let inner = ring.map_or(-1.0, |t| rad - t);
+        s.flush();
+        let x0 = x.max(0);
+        let mut y0 = y.max(0);
+        let x1 = (x + d).min(s.w);
+        let mut y1 = (y + d).min(s.h);
+        if let Some((c0, c1)) = self.clip_y {
+            y0 = y0.max(c0);
+            y1 = y1.min(c1);
+        }
+        // 16 个采样点：偏移是 (i + 0.5) / 4，正好是像素内的四分格中心
+        const SUB: i32 = 4;
+        let step = 1.0 / SUB as f32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let mut hit = 0u32;
+                for j in 0..SUB {
+                    let sy = py as f32 + (j as f32 + 0.5) * step;
+                    for i in 0..SUB {
+                        let sx = px as f32 + (i as f32 + 0.5) * step;
+                        let r = ((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy)).sqrt();
+                        if r <= rad && r >= inner {
+                            hit += 1;
+                        }
+                    }
+                }
+                if hit == 0 {
+                    continue;
+                }
+                s.blend(px, py, c, hit as f32 / (SUB * SUB) as f32);
+            }
+        }
+    }
+
     /// 抗锯齿圆角描边：沿圆角矩形的**内缘**画一圈 `t` 像素宽的边。
     ///
     /// 和 `stroke_round` 的关系同上（GDI `RoundRect` 只有整数台阶）。
@@ -397,9 +469,38 @@ impl Gfx {
         let band = (t + 1.0).ceil() as i32;
         let (bx0, bx1) = (x + band, x + w - band);
         let (by0, by1) = (y + band, y + h - band);
+        // 角区要单独处理：圆弧是从角点往里有 `rad` 那么深的一条曲线，原来那条
+        // 「只扫贴边 2px 窄带」的跳过条件会把圆弧中段整段跳掉 —— 画出来就是圆角
+        // 缺一段（用户报的「圆角处断线」）。角区改成整块扫 + 每像素 4×4 采点算
+        // 真实面积覆盖率：1px 宽的斜向细线只看像素中心，中心点大半落不进环带，
+        // 一样会断。直边段的中心点正好落在环带里，仍走解析式，省一半时间。
+        let ri = rad.ceil() as i32;
+        let (ix0, ix1) = (x + ri, x + w - ri);
+        let (iy0, iy1) = (y + ri, y + h - ri);
+        const SUB: i32 = 4;
+        let sub = 1.0 / SUB as f32;
         for py in y0..y1 {
             let edge_v = py < by0 || py >= by1;
+            let corner_v = py < iy0 || py >= iy1;
             for px in x0..x1 {
+                if corner_v && (px < ix0 || px >= ix1) {
+                    let mut hit = 0u32;
+                    for j in 0..SUB {
+                        let sy = py as f32 + (j as f32 + 0.5) * sub;
+                        for i in 0..SUB {
+                            let sx = px as f32 + (i as f32 + 0.5) * sub;
+                            let d =
+                                crate::render::sd_round_rect(sx, sy, cx, cy, hw, hh, rad);
+                            if d <= 0.0 && d >= -t {
+                                hit += 1;
+                            }
+                        }
+                    }
+                    if hit > 0 {
+                        s.blend(px, py, c, hit as f32 / (SUB * SUB) as f32);
+                    }
+                    continue;
+                }
                 if !(edge_v || px < bx0 || px >= bx1) {
                     continue;
                 }
@@ -495,6 +596,57 @@ impl Gfx {
                     continue;
                 }
                 s.blend(dx, dy, (px[i + 2], px[i + 1], px[i]), a / 255.0);
+            }
+        }
+    }
+
+    /// 抗锯齿直线段（线宽 `t`，两端是圆头）。
+    ///
+    /// 复选框的对勾是两段斜线，GDI 的 1px 直笔在这上面会走成台阶；
+    /// 这里按「像素中心到线段的距离」算覆盖率，斜边才是平的。
+    /// 没挂离屏位图（没有像素通道）时退回 GDI 的粗笔，形状一致但会有锯齿。
+    pub fn line_aa(&self, x1: i32, y1: i32, x2: i32, y2: i32, c: (u8, u8, u8), t: i32) {
+        let half = t.max(1) as f32 * 0.5;
+        let Some(s) = self.surface else {
+            unsafe {
+                let pen = CreatePen(PS_SOLID, t.max(1), colorref(c.0, c.1, c.2));
+                let old = SelectObject(self.hdc, HGDIOBJ(pen.0));
+                let _ = MoveToEx(self.hdc, x1, y1, None);
+                let _ = windows::Win32::Graphics::Gdi::LineTo(self.hdc, x2, y2);
+                SelectObject(self.hdc, old);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+            }
+            return;
+        };
+        let y1 = y1 + self.vp_y;
+        let y2 = y2 + self.vp_y;
+        let (ax, ay) = (x1 as f32, y1 as f32);
+        let (bx, by) = (x2 as f32, y2 as f32);
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        s.flush();
+        // 线段两端是圆头：外接框要按半宽外扩，否则两头会被切平
+        let pad = half.ceil() as i32 + 1;
+        let mut y0 = (y1.min(y2) - pad).max(0);
+        let mut y3 = (y1.max(y2) + pad).min(s.h);
+        if let Some((c0, c1)) = self.clip_y {
+            y0 = y0.max(c0);
+            y3 = y3.min(c1);
+        }
+        let x0 = (x1.min(x2) - pad).max(0);
+        let x3 = (x1.max(x2) + pad).min(s.w);
+        for py in y0..y3 {
+            for px in x0..x3 {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                // 投影到线段上再夹回 [0,1]：夹住之后算的距离就是「到线段的距离」
+                let tt = (((fx - ax) * dx + (fy - ay) * dy) / len2).clamp(0.0, 1.0);
+                let (qx, qy) = (ax + dx * tt, ay + dy * tt);
+                let d = ((fx - qx).powi(2) + (fy - qy).powi(2)).sqrt();
+                let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                s.blend(px, py, c, cov);
             }
         }
     }
@@ -763,6 +915,3 @@ pub fn ellipsize(s: &str, max_w: i32, measure: impl Fn(&str) -> i32) -> String {
         format!("{out}…")
     }
 }
-
-
-

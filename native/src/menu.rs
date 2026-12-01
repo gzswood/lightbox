@@ -37,7 +37,7 @@ enum Act {
     // 长条
     BoxSettings,
     ToggleTopmost,
-    /// 主界面模式 → 桌面模式
+    /// 主界面模式 → Dock 模式
     ModeDesktop,
     /// 主界面模式 → 任务栏模式
     ModeTaskbar,
@@ -105,13 +105,14 @@ fn submenu(text: impl Into<String>, children: Vec<MenuItem>) -> MenuItem {
 
 /// 「主界面模式」二级菜单。
 ///
-/// `bar.desktop == true` 就是桌面模式。这层映射单独抽出来是因为之前写反过
-/// （勾打在了另一项上），表现是「看着当前模式是任务栏，点桌面模式却没反应」。
+/// `bar.desktop == true` 就是 Dock 模式（主界面浮在桌面上、贴屏幕边）。
+/// 这层映射单独抽出来是因为之前写反过（勾打在了另一项上），
+/// 表现是「看着当前模式是任务栏，点 Dock 模式却没反应」。
 fn mode_submenu(desktop: bool) -> MenuItem {
     submenu(
         "主界面模式",
         vec![
-            item("桌面模式", Act::ModeDesktop).checked(desktop),
+            item("Dock模式", Act::ModeDesktop).checked(desktop),
             item("任务栏模式", Act::ModeTaskbar).checked(!desktop),
         ],
     )
@@ -396,7 +397,7 @@ pub fn box_menu(idx: usize) {
     }
 }
 
-/// 切换主界面模式（`true` = 桌面模式，`false` = 任务栏模式）。
+/// 切换主界面模式（`true` = Dock 模式，`false` = 任务栏模式）。
 /// 已经是目标模式就什么都不做 —— 菜单里两项是互斥的，点到当前项不该再刷一次。
 fn set_desktop_mode(desktop: bool) {
     let mut g = app().cfg.lock().unwrap();
@@ -405,16 +406,21 @@ fn set_desktop_mode(desktop: bool) {
     }
     g.bar.desktop = desktop;
     if desktop {
-        // 刚切到桌面模式：清掉旧坐标，让长条落到默认位置
-        // （任务栏上边缘、屏幕水平中间）
+        // 刚切到 Dock 模式：清掉旧坐标，让长条落到默认位置（选中的那条边、居中）。
+        // 选的那条边如果正被任务栏占着，换一条能用的（设置页里那项是灰的，
+        // 但菜单里没有选边的入口，这里替他兜住）。
         g.bar.x = 0;
         g.bar.y = 0;
+        let e = g.bar.dock.edge().free_dock(crate::taskbar::edge());
+        if let Some(side) = config::DockSide::of(e) {
+            g.bar.dock = side;
+        }
     }
     config::save(&g);
     drop(g);
     crate::bar::refresh();
     log::info(if desktop {
-        "已切换到桌面模式"
+        "已切换到 Dock 模式"
     } else {
         "已切换到任务栏模式"
     });
@@ -764,13 +770,13 @@ mod tests {
                 .filter(|c| c.checked)
                 .map(|c| c.text.as_str())
                 .collect();
-            let want = if desktop { "桌面模式" } else { "任务栏模式" };
+            let want = if desktop { "Dock模式" } else { "任务栏模式" };
             assert_eq!(checked, vec![want], "desktop={desktop} 时勾错了项");
 
             // 点下去的动作要和文字对得上
             for c in &m.children {
                 match c.text.as_str() {
-                    "桌面模式" => assert_eq!(c.act, Some(Act::ModeDesktop)),
+                    "Dock模式" => assert_eq!(c.act, Some(Act::ModeDesktop)),
                     "任务栏模式" => assert_eq!(c.act, Some(Act::ModeTaskbar)),
                     other => panic!("多出来的子项：{other}"),
                 }

@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_PARENT, GWLP_HWNDPARENT, GW_OWNER,
 };
 
+use crate::geom::Edge;
 use crate::util::wide;
 
 /// 是不是 Windows 11（build >= 22000）。结果缓存，进程内只查一次。
@@ -84,14 +85,12 @@ pub fn taskbar() -> Option<HWND> {
     }
 }
 
-/// 任务栏托盘区（`TrayNotifyWnd`）的左边界，屏幕物理像素。
+/// 任务栏托盘区（`TrayNotifyWnd`）的矩形
 ///
-/// 托盘那块里装着输入法、网络、音量、时钟和「显示桌面」按钮 —— 胶囊排位时
-/// 一律不许越过这条线，否则就是把用户正在看的时间/通知盖住了。
-///
+/// 那条边上的排位一律不许越过它，否则就是把用户正在看的时间/通知盖住了。
 /// 取不到（Win11 任务栏交给 XAML 岛渲染、自动隐藏、语言版本差异）就返回 `None`，
 /// 调用方退回「整条任务栏」，至少不会算出更差的结果。
-pub fn tray_left() -> Option<i32> {
+fn tray_rect() -> Option<RECT> {
     unsafe {
         let tb = taskbar()?;
         let cls = wide("TrayNotifyWnd");
@@ -107,8 +106,18 @@ pub fn tray_left() -> Option<i32> {
         }
         let mut r = RECT::default();
         GetWindowRect(h, &mut r).ok()?;
-        Some(r.left)
+        Some(r)
     }
+}
+
+/// 托盘的左边界（底部 / 顶部任务栏用）
+pub fn tray_left() -> Option<i32> {
+    tray_rect().map(|r| r.left)
+}
+
+/// 托盘的上边界（左侧 / 右侧任务栏用：竖着排时托盘在最下头）
+pub fn tray_top() -> Option<i32> {
+    tray_rect().map(|r| r.top)
 }
 
 /// 任务栏里「任务按钮区」的矩形（固定图标 + 正在运行的程序按钮）。
@@ -153,11 +162,22 @@ pub fn left_limit() -> Option<i32> {
     task_buttons_rect().map(|r| r.left)
 }
 
-/// 任务栏占的那一条矩形（物理像素）。
+/// 任务栏那一条：矩形 + 贴着哪条屏幕边。
 ///
-/// 只有「确实贴在屏幕底部、横跨整屏」的任务栏才算数 —— 侧边任务栏、
-/// 自动隐藏（被推到屏幕外）的都不成立，这时长条不能往里嵌。
-pub fn strip() -> Option<RECT> {
+/// 有了 `edge`，长条就知道该横排还是竖排、该往哪个方向让位。
+#[derive(Clone, Copy, Debug)]
+pub struct Strip {
+    /// 可用带矩形（物理像素；Win11 已扣掉任务栏自己那 1px 描边）
+    pub rect: RECT,
+    /// 贴着的屏幕边
+    pub edge: Edge,
+}
+
+/// 任务栏占的那一条（物理像素）。
+///
+/// 四条边都认，但必须是「真的贴着屏幕边、横跨/纵跨整屏」的那一条 ——
+/// 自动隐藏（被推到屏幕外）的任务栏不成立，这时长条不能往里嵌。
+pub fn strip() -> Option<Strip> {
     let tb = taskbar()?;
     let mut r = RECT::default();
     unsafe {
@@ -173,31 +193,147 @@ pub fn strip() -> Option<RECT> {
                 .into_iter()
                 .find(|m| r.left < m.rect.right && r.right > m.rect.left)
         })?;
-    let full_bottom = mon.rect.bottom;
-    let work_bottom = mon.work.bottom;
-    // ① 贴屏幕底（自动隐藏时任务栏会被推到屏幕外，这里就不成立）
-    if (r.bottom - full_bottom).abs() > 1 {
-        return None;
-    }
-    // ② 上沿正好是工作区下沿（确实是占了屏幕底部那一条）
-    if (r.top - work_bottom).abs() > 1 {
-        return None;
-    }
-    // ③ 横跨整屏（侧边任务栏宽度不对）
-    if r.right - r.left < (mon.rect.right - mon.rect.left) * 9 / 10 {
-        return None;
-    }
+    let sw = mon.rect.right - mon.rect.left;
+    let sh = mon.rect.bottom - mon.rect.top;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
     // Win11：`Shell_TrayWnd` 的窗口矩形比它**画出来的那条**高 1px —— 顶上那一行是
     // 任务栏自己的描边（实测：任务栏 71..118，其中 71 是 1px 灰描边，72..118 才是底）。
     // 贴条压到描边行上，就会在任务栏上沿露出一条、看着「比任务栏高一点点」。
-    // 所以把可用带整体下移 1px（高度也少 1px，底边不动）。Win10 没有这行描边。
+    // 所以把可用带往里收 1px。Win10 没有这行描边。
     let d = if is_win11() { 1 } else { 0 };
-    Some(RECT {
-        left: r.left,
-        top: r.top + d,
-        right: r.right,
-        bottom: r.bottom,
-    })
+
+    // ① 底部：底边贴屏幕底、上沿正好是工作区下沿、横跨整屏
+    if (r.bottom - mon.rect.bottom).abs() <= 1
+        && (r.top - mon.work.bottom).abs() <= 1
+        && w * 10 >= sw * 9
+    {
+        return Some(Strip {
+            rect: RECT {
+                left: r.left,
+                top: r.top + d,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            edge: Edge::Bottom,
+        });
+    }
+    // ② 顶部：顶边贴屏幕顶、下沿正好是工作区上沿、横跨整屏
+    if (r.top - mon.rect.top).abs() <= 1
+        && (r.bottom - mon.work.top).abs() <= 1
+        && w * 10 >= sw * 9
+    {
+        return Some(Strip {
+            rect: RECT {
+                left: r.left,
+                top: r.top + d,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            edge: Edge::Top,
+        });
+    }
+    // ③ 左侧：左边贴屏幕左、右边正好是工作区左沿、纵跨整屏
+    if (r.left - mon.rect.left).abs() <= 1
+        && (r.right - mon.work.left).abs() <= 1
+        && h * 10 >= sh * 9
+    {
+        return Some(Strip {
+            rect: RECT {
+                left: r.left + d,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            edge: Edge::Left,
+        });
+    }
+    // ④ 右侧
+    if (r.right - mon.rect.right).abs() <= 1
+        && (r.left - mon.work.right).abs() <= 1
+        && h * 10 >= sh * 9
+    {
+        return Some(Strip {
+            rect: RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right - d,
+                bottom: r.bottom,
+            },
+            edge: Edge::Right,
+        });
+    }
+    None
+}
+
+/// 桌面任务栏现在贴在哪条屏幕边（**只看形状**，不要求它正好卡在工作区边上）。
+///
+/// 和 `strip()` 的区别：`strip()` 是「长条能不能嵌进去」的判据，任务栏被自动隐藏、
+/// 或者被别人的工具栏（我们自己的预留带）挤开时它会返回 `None`；这里只回答
+/// 「Windows 任务栏在左边 / 底部 / 右边还是顶部」，用于 Dock 模式选边时的冲突判断。
+pub fn edge() -> Option<Edge> {
+    let tb = taskbar()?;
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRect(tb, &mut r).ok()?;
+    }
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let mon = crate::geom::monitors()
+        .into_iter()
+        .find(|m| {
+            cx >= m.rect.left
+                && cx < m.rect.right
+                && cy >= m.rect.top
+                && cy < m.rect.bottom
+        })
+        .or_else(|| crate::geom::monitors().into_iter().next())?;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (sw, sh) = (
+        mon.rect.right - mon.rect.left,
+        mon.rect.bottom - mon.rect.top,
+    );
+    // 横条（宽 ≥ 高）只可能在上 / 下两条边：比谁更近。
+    // 不要求距离为 0 —— 任务栏被别的工具栏挤开、或者自动隐藏被推到屏幕外时，
+    // 它仍然是「底部任务栏」，这里要照实给出来。
+    if w >= h {
+        if w * 2 < sw {
+            return None; // 又短又粗，不像一条任务栏
+        }
+        Some(if (mon.rect.bottom - r.bottom).abs() <= (r.top - mon.rect.top).abs() {
+            Edge::Bottom
+        } else {
+            Edge::Top
+        })
+    } else {
+        if h * 2 < sh {
+            return None;
+        }
+        Some(if (r.left - mon.rect.left).abs() <= (mon.rect.right - r.right).abs() {
+            Edge::Left
+        } else {
+            Edge::Right
+        })
+    }
+}
+
+/// 长条在任务栏里能排布的那段区间（沿轴线，物理像素）。
+///
+/// 底部 / 顶部任务是横着的，区间是左右向；左侧 / 右侧是竖着的，区间是上下向。
+/// 两头都要避开：一头是开始按钮和固定图标，另一头是托盘（时间、网络、音量）。
+pub fn limits(edge: Edge) -> Option<(i32, i32)> {
+    let r = strip()?.rect;
+    if edge.vertical() {
+        let lo = task_buttons_rect()
+            .map(|b| b.top)
+            .unwrap_or(r.top + 8)
+            .max(r.top + 8);
+        let hi = tray_top().unwrap_or(r.bottom - 24) - 4;
+        Some((lo, hi))
+    } else {
+        let lo = left_limit().unwrap_or(r.left + 8).max(r.left + 8);
+        let hi = tray_left().unwrap_or(r.right - 24) - 4;
+        Some((lo, hi))
+    }
 }
 
 /// 任务栏客户区原点的屏幕坐标

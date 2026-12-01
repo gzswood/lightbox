@@ -36,6 +36,12 @@ const RETRY_EVERY: u64 = 30 * 60 * 1000;
 /// 网络超时（毫秒）。一次检查可能要发两三个请求（跳转 / 真正取数据），
 /// 每个请求都重新计时，所以这个值不用乘。
 const TIMEOUT_MS: u32 = 8000;
+/// 自动检查失败后的重试节奏（秒）。开机自启时网络常常要十几秒到一两分钟后才
+/// 真正可用（Wi-Fi 关联、DHCP 拿地址、拨号），一次失败不代表没网，
+/// 所以在记失败之前按这个节奏多试几轮，光等待累计约两分半，加上请求超时约三分钟。
+const RETRY_STEPS: [u64; 6] = [3, 6, 12, 24, 48, 60];
+/// 探测「网络通不通」时，单次 TCP 连接的超时（毫秒）
+const PROBE_TIMEOUT_MS: u64 = 2000;
 /// 清单最大字节数
 const MAX_BYTES: usize = 256 * 1024;
 
@@ -292,9 +298,70 @@ fn do_check() -> Result<bool, String> {
     Ok(newer)
 }
 
+/// 检查一次，失败就按 `RETRY_STEPS` 再试几轮。
+///
+/// 为什么不在检查前先「探一下网络」再决定查不查：公司代理 / 加速器环境下
+/// 直连 443 常常不通，但 WinHTTP 走代理是能取到清单的，用探测结果当门槛会把
+/// 这类用户误判成「没网」，反而查不了。所以以真实请求的结果为准，失败只当
+/// 「可能还没就绪」，多试几轮再说 —— 结果一样，但不会误伤代理环境。
+///
+/// 成功后 `do_check` 会自己写 `last_check`；这几轮的失败**不落盘**，
+/// 所以在「记失败 + 30 分钟节流」之前，设置页不会先闪一下失败状态。
+fn do_check_patient() -> Result<bool, String> {
+    let mut last = match do_check() {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    for (i, secs) in RETRY_STEPS.iter().enumerate() {
+        log::info(&format!(
+            "检查更新失败：{last}；{secs} 秒后重试（第 {}/{} 次）",
+            i + 1,
+            RETRY_STEPS.len()
+        ));
+        std::thread::sleep(Duration::from_secs(*secs));
+        match do_check() {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// 网络到底通不通：只做「解析主机 + TCP 连端口」，不发 HTTP。
+///
+/// 唯一用途是**给错误信息定性** —— 检查已经失败了，再看一眼是「根本没网」
+/// 还是「网通但服务器/证书有问题」，提示才写得准。它不参与「是否发起检查」的
+/// 决策（原因见 `do_check_patient`）。
+fn net_reachable() -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let Some((host, port)) = update_urls().iter().find_map(|u| http::host_port_of(u)) else {
+        return true;
+    };
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    addrs.take(4).any(|a| {
+        TcpStream::connect_timeout(&a, Duration::from_millis(PROBE_TIMEOUT_MS)).is_ok()
+    })
+}
+
 /// 检查一次（异步）。`manual` 只决定要不要给用户弹结果框 ——
 /// **无论自动还是手动，都不会主动抢焦点弹窗**，自动检查只点红点。
+///
+/// 界面入口（托盘、设置页）走这条：一次请求就给结果，失败时补一句网络定性，
+/// 不让用户干等。
 pub fn check(manual: bool) {
+    start_check(manual, false);
+}
+
+/// 后台入口（启动首查 + 定时轮询）：失败后会在内部多试几轮，
+/// 专门对付「开机时网络还没起来」。
+pub fn check_auto() {
+    start_check(false, true);
+}
+
+fn start_check(manual: bool, patient: bool) {
     {
         let mut m = MEM.lock().unwrap();
         if m.busy {
@@ -306,18 +373,29 @@ pub fn check(manual: bool) {
             m.manual = true;
         }
     }
-    std::thread::spawn(|| {
-        let r = do_check();
+    std::thread::spawn(move || {
+        let mut err = match if patient {
+            do_check_patient()
+        } else {
+            do_check()
+        } {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        // 查完还是失败：先确认是不是根本没网，提示写准一点
+        if !err.is_empty() && !net_reachable() {
+            err.push_str("\n\n当前网络尚未连接，请连上网络后重试。");
+        }
         {
             let mut m = MEM.lock().unwrap();
             m.busy = false;
             m.checked_at = now_ms();
-            if let Err(e) = &r {
-                m.error = e.clone();
+            if !err.is_empty() {
+                m.error = err.clone();
             }
         }
-        if let Err(e) = &r {
-            log::info(&format!("检查更新失败：{e}"));
+        if !err.is_empty() {
+            log::info(&format!("检查更新失败：{err}"));
         }
         notify_main();
     });
@@ -446,6 +524,9 @@ pub fn probe() -> Result<String, String> {
 /// 「上次成功检查」，如果用户上午手动查过一次，下午重开软件时按 24 小时节流
 /// 就会直接跳过 —— 结果设置页永远不亮红点，看起来像「根本不检查更新」。
 /// 开了软件就该知道自己是不是旧版，所以每次启动都问一次。
+///
+/// 首轮走 `check_auto`（失败后在内部多试几轮）：开机自启时网络往往还没起来，
+/// 一次性失败会让设置页一直挂着「检查失败」，要等下一个 30 分钟周期才恢复。
 pub fn start() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(8));
@@ -462,7 +543,7 @@ pub fn start() {
                 let mut d2 = load_disk();
                 d2.last_try = now_ms();
                 save_disk(&d2);
-                check(false);
+                check_auto();
             }
             first_round = false;
             std::thread::sleep(Duration::from_secs(30 * 60));

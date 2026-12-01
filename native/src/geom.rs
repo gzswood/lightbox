@@ -8,6 +8,39 @@ use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
+/// 一条屏幕边。
+///
+/// 长条只认「贴着哪条屏幕边」这一件事：嵌任务栏、停靠预留、竖排还是横排，
+/// 都由它推出来。四个方向都用同一套代码，避免出现「底部能用、左边就傻掉」。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    /// 贴着这条边时，长条是不是竖排（上下堆叠）
+    pub fn vertical(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+
+    /// Dock 模式选边：想用的那条被任务栏占了，就按「底 → 左 → 右」换一条能用的。
+    ///
+    /// 三条边都被占（侧边 + 底部同时有工具栏，几乎不可能）就还用想用的那条，
+    /// 至少位置可预期，不会莫名其妙跳到半空。
+    pub fn free_dock(self, taken: Option<Edge>) -> Edge {
+        if taken != Some(self) {
+            return self;
+        }
+        [Edge::Bottom, Edge::Left, Edge::Right]
+            .into_iter()
+            .find(|e| taken != Some(*e))
+            .unwrap_or(self)
+    }
+}
+
 /// 一块显示器
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {

@@ -106,6 +106,12 @@ fn join_url(base: &str, loc: &str) -> String {
     format!("{origin}{dir}{loc}")
 }
 
+/// 取 URL 的主机和端口（默认端口已补好），给「网络通不通」的探测用。
+/// 地址拆不出来时返回 `None` —— 调用方别据此判定网络状态，交给 HTTP 层报错。
+pub fn host_port_of(url: &str) -> Option<(String, u16)> {
+    split_url(url).ok().map(|(_, host, port, _)| (host, port))
+}
+
 struct Resp {
     code: u32,
     location: String,

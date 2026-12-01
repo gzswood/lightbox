@@ -62,6 +62,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_WATCHDOG: usize = 1;
 const WATCHDOG_MS: u32 = 200;
 
+/// 悬停打开面板的定时器 id 与延迟（毫秒）。
+///
+/// 不能一进盒子就弹：鼠标扫过长条时会一路弹一串面板。停够这个时间才弹，
+/// 移开就撤掉计时 —— 这才是「悬停」而不是「路过」。
+
 /// 自己给自己投递的「把长条重新摆正」消息（WM_APP + 1）
 const WM_APP_REASSERT: u32 = 0x8000 + 1;
 
@@ -79,7 +84,7 @@ static DISPLAY_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// 长条离屏幕边缘的最小留白（浮在桌面上时）
 const SCREEN_MARGIN: i32 = 24;
-/// 桌面模式拖动时，离工作区边缘小于这个距离就吸上去（物理像素）
+/// Dock 模式拖动时，离屏幕边小于这个距离就吸上去（物理像素）
 const SNAP_DIST: i32 = 18;
 /// 胶囊左右内边距（同时也是每个分段的内边距，段与段之间会贴得很近）
 const PAD_X: i32 = 3;
@@ -99,7 +104,7 @@ const LABEL_CHARS: usize = 2;
 /// 这是参考软件（旧网页版 `BoxView.tsx`）的原公式：
 /// `fontSize: designH * 0.3`，`designH` 就是任务栏厚度。
 const TEXT_RATIO: f32 = 0.30;
-/// 参考软件里图标 = 任务栏厚度 × 0.66；桌面模式没有任务栏可量，
+/// 参考软件里图标 = 任务栏厚度 × 0.66；没有任务栏可量时，
 /// 就用「文字 ÷ 图标」的同一比例反推，保持两者的相对大小不变。
 const ICON_RATIO: f32 = 0.66;
 
@@ -114,11 +119,13 @@ enum Hover {
 struct Seg {
     id: String,
     icon: Option<IconBmp>,
-    /// 这个分段在长条里的横坐标（相对窗口左边）
+    /// 这个分段在长条里的左上角（相对窗口）
     x: i32,
-    /// 这个分段的宽度
+    y: i32,
+    /// 这个分段的尺寸：横排时高度 = 整条高，竖排时宽度 = 整条宽
     w: i32,
-    /// 分段右侧那两个字（空 = 不显示）
+    h: i32,
+    /// 分段的名字。横排时在图标右侧，竖排时在图标下方（空 = 不显示）
     label: String,
 }
 
@@ -154,6 +161,12 @@ struct BarState {
     text_px: i32,
     /// 是否嵌在任务栏里
     in_bar: bool,
+    /// 贴着哪条屏幕边（`None` = 浮在桌面中间、不靠边）
+    edge: Option<geom::Edge>,
+    /// Dock 模式选定的那条边（`None` = 任务栏模式）。拖动时靠它判断「只能沿边挪」。
+    dock: Option<geom::Edge>,
+    /// 竖排（贴左边 / 右边时）：分段上下堆叠，名字在图标下方
+    vertical: bool,
     /// 第一次排布时才需要把窗口显示出来；之后的重排不许改变显隐
     /// （否则被 Win+D 最小化 / 隐藏后，一次定时重排就又自己冒出来）
     shown_once: bool,
@@ -210,6 +223,9 @@ fn state() -> &'static Mutex<BarState> {
             icon: ICON_MAX,
             text_px: 0,
             in_bar: false,
+            edge: None,
+            dock: None,
+            vertical: false,
             shown_once: false,
             keep: true,
             raised_for_desktop: false,
@@ -225,13 +241,15 @@ fn state() -> &'static Mutex<BarState> {
 }
 
 /// 鼠标点到了第几段（绝对序号）。滚动之前的段不算。
+///
+/// 横排竖排共用一套：每个分段都有自己的矩形，两个轴都比一次即可。
 fn seg_at(x: i32, y: i32) -> Option<usize> {
     let s = state().lock().unwrap();
-    if y < 0 || y >= s.win_h {
+    if x < 0 || x >= s.win_w || y < 0 || y >= s.win_h {
         return None;
     }
     for (i, seg) in s.segs.iter().enumerate().skip(s.scroll) {
-        if x >= seg.x && x < seg.x + seg.w {
+        if x >= seg.x && x < seg.x + seg.w && y >= seg.y && y < seg.y + seg.h {
             return Some(i);
         }
     }
@@ -327,9 +345,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             reassert(hwnd);
             LRESULT(0)
         }
+        crate::appbar::CALLBACK => {
+            // 外壳关于「底部预留带」的通知：全屏应用开关 / 别的工具栏挪位 / 状态变化
+            crate::appbar::on_notify(wp.0, lp.0);
+            LRESULT(0)
+        }
         WM_TIMER => {
-            if wp.0 == TIMER_WATCHDOG {
-                watchdog(hwnd);
+            match wp.0 {
+                TIMER_WATCHDOG => watchdog(hwnd),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -481,7 +505,7 @@ fn restore_without_activate(hwnd: HWND) {
 
 /// 长条该不该待在置顶带。
 ///
-/// 任务栏模式必须（贴条要压住任务栏）；桌面模式只在用户勾了「置顶」时才该进
+/// 任务栏模式必须（贴条要压住任务栏）；Dock 模式只在用户勾了「置顶」时才该进
 /// —— 否则它就是个普通浮动窗口，被别的窗口盖住是正常的。
 fn need_topmost(in_bar: bool, user_topmost: bool) -> bool {
     in_bar || user_topmost
@@ -518,12 +542,12 @@ fn reassert(hwnd: HWND) {
     let in_bar = state().lock().unwrap().in_bar;
     unsafe {
         // 以前这里无条件 `HWND_TOPMOST`，任务栏模式下是对的（贴条要压住任务栏），
-        // 但在**桌面模式**下就是 bug：长条只是浮在桌面上的普通窗口，一旦被系统
+        // 但在 **Dock 模式**下就是 bug：长条只是浮在桌面上的普通窗口，一旦被系统
         // 藏过一次（切虚拟桌面、Win+D、锁屏恢复、显示器休眠…都会走这条反弹路径），
         // 就会被永久抬进置顶带，之后盖住所有窗口 —— 用户看到的就是
         // 「没设置置顶，主界面却总在最前面」，而且只能重启程序才恢复。
         //
-        // 现在按模式来：任务栏模式或用户勾了置顶才进置顶带；桌面模式只恢复显示，
+        // 现在按模式来：任务栏模式或用户勾了置顶才进置顶带；Dock 模式只恢复显示，
         // 用 SWP_NOZORDER 保持它原来的层级。
         // SWP_SHOWWINDOW 还要留着：它会把 WS_VISIBLE 一起重新断言一遍 —— 有些
         // 「隐式隐藏」（owner 被藏、任务栏重排）只看 IsWindowVisible 是看不出来的。
@@ -645,7 +669,7 @@ fn is_topmost(hwnd: HWND) -> bool {
 /// 「留守」看门狗（每 200ms 一次）。
 ///
 /// 「显示桌面 / Win+D」在不同系统上干的事不一样：
-///  · Win10 / 桌面模式：把**桌面窗口抬到普通窗口层的最上面**，把所有普通窗口盖住。
+///  · Win10 / Dock 模式：把**桌面窗口抬到普通窗口层的最上面**，把所有普通窗口盖住。
 ///    这时长条的 `IsWindowVisible` / `IsIconic` 全都正常，前台窗口也还是原来那个
 ///    程序 —— 按前后台判断会完全失效；
 ///  · Win11 / 任务栏模式：贴条是顶层窗口（owner = 任务栏），会被一起**最小化或藏起来**，
@@ -668,7 +692,7 @@ fn watchdog(hwnd: HWND) {
         )
     };
     // 切屏过渡期：任务栏和长条的层级关系全在变，这里插一脚只会互相打架
-    // （以前任务栏条一时取不到 → 被当成桌面模式 → 每 200ms 升降一次置顶）。
+    // （以前任务栏条一时取不到 → 被当成 Dock 模式 → 每 200ms 升降一次置顶）。
     // 过渡期交给每秒一次的「自愈」，它结束时会把层级和显隐一起定下来。
     if settling {
         return;
@@ -927,6 +951,9 @@ fn rebuild() {
         }
         (s.keep, old)
     };
+    // 窗口要销毁了：先撤掉底部预留带（登记的句柄马上就失效），
+    // 新窗口建好后 `layout_and_paint` 会按需重新登记
+    crate::appbar::release();
     if let Some(old) = old {
         unsafe {
             if IsWindow(Some(old)).as_bool() {
@@ -967,17 +994,88 @@ pub fn contains_screen(x: i32, y: i32) -> bool {
         && y < s.origin.y + s.win_h
 }
 
-/// 长条在任务栏里能拖到的范围。
+/// 桌面浮动时可以活动的区域（工作区 + 我们自己预留的那一条）。
 ///
-/// 返回 (左沿最左能到哪, 右沿最右能到哪)：左边不许越过任务栏左沿
-/// （Win10 上还要避开开始按钮和固定图标），右边不许压到托盘图标。
+/// 判「这条边是不是别人占的」用的是**缺口边沿**，不是任何状态标记：工作区在这条
+/// 边上的边沿正好落在我们预留带的内沿，说明这块缺口就是自己让出来的，那条边本来
+/// 就是长条的。拿状态标记去判会形成反馈环（登记 → 工作区挪 → 以为被占 → 撤销 →
+/// 恢复），长条会在屏幕边和里面一格之间反复横跳。
+fn float_area(mon: &geom::Monitor) -> RECT {
+    let mut a = mon.work;
+    let Some((edge, rc)) = crate::appbar::band_at(&mon.rect) else {
+        return a;
+    };
+    let mine = match edge {
+        geom::Edge::Bottom => (a.bottom - rc.top).abs() <= 2,
+        geom::Edge::Top => (a.top - rc.bottom).abs() <= 2,
+        geom::Edge::Left => (a.left - rc.right).abs() <= 2,
+        geom::Edge::Right => (a.right - rc.left).abs() <= 2,
+    };
+    if mine {
+        // 那条带本来就是留给长条的，算回可用区
+        match edge {
+            geom::Edge::Bottom => a.bottom = a.bottom.max(rc.bottom),
+            geom::Edge::Top => a.top = a.top.min(rc.top),
+            geom::Edge::Left => a.left = a.left.min(rc.left),
+            geom::Edge::Right => a.right = a.right.max(rc.right),
+        }
+    }
+    a
+}
+
+/// 长条现在贴着哪条边（够近 + 那条边是空的才停靠）。
+///
+/// 只看**锚点**（左上角 + 上一次的尺寸），不看最终矩形 —— 最终矩形本身依赖
+/// 朝向（竖排会变宽窄），拿它当输入就成了自己推自己。
+fn dock_edge(
+    mon: &geom::Monitor,
+    area: &RECT,
+    tb_edge: Option<geom::Edge>,
+    px: i32,
+    py: i32,
+    w: i32,
+    h: i32,
+) -> Option<geom::Edge> {
+    // 任务栏自己占着的那条边不算空 —— 否则任务栏刚被挪到这条边上时，
+    // 我们会在同一条边再登记一条，两家抢地方
+    let free = |e: geom::Edge| {
+        if tb_edge == Some(e) {
+            return false;
+        }
+        match e {
+            geom::Edge::Bottom => area.bottom >= mon.rect.bottom - 1,
+            geom::Edge::Top => area.top <= mon.rect.top + 1,
+            geom::Edge::Left => area.left <= mon.rect.left + 1,
+            geom::Edge::Right => area.right >= mon.rect.right - 1,
+        }
+    };
+    // 顺序即优先级：两边一样近时先算底边（最常用的位置）
+    let cands = [
+        (geom::Edge::Bottom, (mon.rect.bottom - (py + h)).abs()),
+        (geom::Edge::Top, (py - mon.rect.top).abs()),
+        (geom::Edge::Left, (px - mon.rect.left).abs()),
+        (geom::Edge::Right, (mon.rect.right - (px + w)).abs()),
+    ];
+    let mut best: Option<(i32, geom::Edge)> = None;
+    for (e, d) in cands {
+        if d <= SNAP_DIST && free(e) && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+            best = Some((d, e));
+        }
+    }
+    best.map(|(_, e)| e)
+}
+
+/// Dock 模式选的那条边
+fn dock_edge_of(side: crate::config::DockSide) -> geom::Edge {
+    side.edge()
+}
+
+/// 长条在任务栏里能拖到的范围（沿轴线）。
+///
+/// 一头不许越过开始按钮 / 固定图标，另一头不许压到托盘（时间、网络、音量）。
 fn drag_limits() -> Option<(i32, i32)> {
-    let r = crate::taskbar::strip()?;
-    let right = crate::taskbar::tray_left().unwrap_or(r.right - 24) - 4;
-    let left = crate::taskbar::left_limit()
-        .unwrap_or(r.left + 8)
-        .max(r.left + 8);
-    Some((left, right))
+    let st = crate::taskbar::strip()?;
+    crate::taskbar::limits(st.edge)
 }
 
 /// 屏幕坐标 → 窗口坐标。
@@ -1033,46 +1131,95 @@ fn seg_width(label: &str, icon: i32, text_px: i32) -> i32 {
     }
 }
 
+/// 图标边长 + 名称字号。**横排（底/顶任务栏）、竖排（左/右任务栏）、Dock 全都走这里**，
+/// 一处算完，四个方向不会各算各的、各差一两像素。
+///
+/// 字号为什么按图标反推而不是按任务栏厚度：
+/// 竖排量到的「厚度」是任务栏**宽度**，比横排的高多一圈内边距（实测 62 vs 40），
+/// 同一个 `厚度 × 0.30` 在竖排得 19px、横排得 12px —— 就是用户反馈的「左边字更大」。
+/// 而图标横竖同源（都是 `ICON_MAX × 缩放`），反推出来的字号必然完全一致。
+///
+/// 并且这和参考软件的原公式等价：`字号 = 厚度 × 0.30`、`图标 = 厚度 × 0.66`，
+/// 所以 `字号 = 图标 × 0.30 / 0.66`。只有图标被 `ICON_MAX` 封顶时才不同 ——
+/// 那种情况按厚度算会得到「大字号小图标」，本来就不协调。
+///
+/// `dock_px` 是 Dock 竖排的图标边长（像素，见设置里的滑块）。
+fn icon_and_text(
+    thick: Option<i32>,
+    scale: f32,
+    vertical: bool,
+    dock: bool,
+    dock_px: u32,
+) -> (i32, i32) {
+    let base = match thick {
+        Some(t) => (((ICON_MAX as f32) * scale).round() as i32)
+            .min((t - 4).max(20) - 4)
+            .max(14),
+        None => (((ICON_MAX as f32) * scale).round() as i32).max(16),
+    };
+    // Dock 模式竖排（贴屏幕左/右、没有任务栏可嵌）按用户设的**像素**定大小：
+    // 一列 26px 排下来太单薄。字号**不**跟着变，用户要的是图标更大。
+    let icon = if dock && vertical {
+        (dock_px as i32).max(8)
+    } else {
+        base
+    };
+    let text = ((base as f32) * (TEXT_RATIO / ICON_RATIO)).round() as i32;
+    (icon, text.max(9))
+}
+
+/// 一段在轴线上的长度：横排看宽，竖排看高
+fn main_len(s: &Seg, vertical: bool) -> i32 {
+    if vertical {
+        s.h
+    } else {
+        s.w
+    }
+}
+
+/// 这一批段在轴线上一共多长
+fn main_len_of(segs: &[Seg], vertical: bool) -> i32 {
+    segs.iter().map(|s| main_len(s, vertical)).sum()
+}
+
 /// 从第 `from` 段开始，预算内最多能放几段
-fn fit_count(segs: &[Seg], from: usize, budget: i32) -> usize {
+fn fit_count(segs: &[Seg], from: usize, budget: i32, vertical: bool) -> usize {
     let mut used = 0;
     let mut c = 0;
     for s in segs.iter().skip(from) {
-        if c > 0 && used + s.w > budget {
+        if c > 0 && used + main_len(s, vertical) > budget {
             break;
         }
-        used += s.w;
+        used += main_len(s, vertical);
         c += 1;
     }
     c
 }
 
-/// 这一批段的总宽
-fn width_of(segs: &[Seg]) -> i32 {
-    segs.iter().map(|s| s.w).sum()
-}
-
 /// 算窗口尺寸、位置并重绘
 fn layout_and_paint() {
     let cfg = app().cfg.lock().unwrap().clone();
-    let hwnd = match state().lock().unwrap().hwnd {
-        Some(h) => h,
-        None => return,
+    let (hwnd, settling, keep) = {
+        let s = state().lock().unwrap();
+        let Some(h) = s.hwnd else { return };
+        (h, s.settling, s.keep)
     };
 
     // —— 放在哪儿 ——
-    // 首选：整条嵌进任务栏（一个胶囊），左端贴着任务栏左侧、右端随内容伸缩。
-    // 用户明确要求「以左边为基准」：托盘里的图标/时钟宽度会变，拿右边当基准
-    // 长条就会跟着左右跑。任务栏不是底部横条（侧边 / 自动隐藏），或者用户
-    // 在设置里选了「桌面模式」时，退回「浮在桌面上」。
+    // 首选：整条嵌进任务栏（一个胶囊）。任务栏在哪条边，长条就跟到哪条边：
+    // 底部 / 顶部 → 横排（图标在左、名字在右）；左侧 / 右侧 → 竖排
+    // （图标在上、名字两个汉字在下面）。
+    // 基准取轴线的起点（左边 / 上边）：托盘那边的图标和时钟宽度会变，拿另一头
+    // 当基准长条就会跟着挪来挪去。
+    // 任务栏不可用（自动隐藏 / 取不到条），或者用户选了「Dock 模式」时，退回
+    // 「贴在某条屏幕边上」——那条边会向系统登记预留带，最大化窗口让开它。
     let mut strip = if cfg.bar.desktop {
         None
     } else {
         crate::taskbar::strip()
     };
-    // 排障：用户是任务栏模式却拿不到任务栏条（切屏过渡态 / 任务栏在侧边或
-    // 自动隐藏），长条会退回「浮在桌面」，看着就像主界面不见了。只在状态
-    // 翻转时记一条，不刷屏。
+    // 排障：用户是任务栏模式却拿不到任务栏条（切屏过渡态 / 自动隐藏），
+    // 长条会退回「浮在桌面」，看着就像主界面不见了。只在状态翻转时记一条，不刷屏。
     {
         let wants_bar = !cfg.bar.desktop;
         let got_bar = strip.is_some();
@@ -1082,100 +1229,178 @@ fn layout_and_paint() {
         }
         s.was_strip_missing = wants_bar && !got_bar;
     }
-    // 任务栏里可排的区间 [left, right)
+    // 任务栏里可排的区间 [lo, hi)（沿轴线：横排是左右，竖排是上下）
     let mut slot = (0, 0);
-    // 长条左沿能到的最左位置（拖动时的边界）
-    let mut hard_left = 0;
-    if let Some(r) = strip {
-        // 右边界：托盘左边。托盘那块装着时钟、网络、音量、输入法 ——
-        // 压上去就是遮住用户正在看的东西。
-        let right = crate::taskbar::tray_left().unwrap_or(r.right - 24) - 4;
-        // 左边界：避开左侧的开始按钮 / 固定图标（Win10 取任务按钮区左沿）。
-        // 这个位置只随用户固定/取消固定图标变化，托盘图标增减不影响它。
-        hard_left = crate::taskbar::left_limit()
-            .unwrap_or(r.left + 8)
-            .max(r.left + 8);
-        // 胶囊再宽也不许超过任务栏的六成 —— 免得它变成一条横贯的墙
-        let max_w = ((r.right - r.left) * 3 / 5).min(right - hard_left);
-        if right - hard_left >= 120 {
-            // 左端固定贴着任务栏左侧，右端随内容长短伸缩
-            slot = (hard_left, hard_left + max_w.max(120));
+    if let Some(st) = strip {
+        // 嵌在任务栏里就不需要预留带（任务栏自己就占着那条边）
+        crate::appbar::release();
+        let (lo, hi) = crate::taskbar::limits(st.edge).unwrap_or_else(|| {
+            // 取不到按钮区 / 托盘（Win11 的 XAML 任务栏）就退回整条
+            if st.edge.vertical() {
+                (st.rect.top + 8, st.rect.bottom - 24)
+            } else {
+                (st.rect.left + 8, st.rect.right - 24)
+            }
+        });
+        let span = if st.edge.vertical() {
+            st.rect.bottom - st.rect.top
+        } else {
+            st.rect.right - st.rect.left
+        };
+        // 胶囊再长也不许超过任务栏的六成 —— 免得它变成一条贯通的墙
+        let max_main = (span * 3 / 5).min(hi - lo);
+        if hi - lo >= 120 {
+            slot = (lo, lo + max_main.max(120));
         } else {
             strip = None; // 任务栏里塞不下 → 浮在桌面上
         }
     }
 
     let mon = match &strip {
-        Some(r) => geom::work_area_at((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+        Some(st) => geom::work_area_at((st.rect.left + st.rect.right) / 2, (st.rect.top + st.rect.bottom) / 2),
         None => geom::work_area_at(cfg.bar.x, cfg.bar.y),
     };
     let scale = (mon.scale as f32 / 96.0).clamp(0.75, 3.0);
 
-    // —— 尺寸 ——
-    let (win_h, icon) = match &strip {
-        Some(r) => {
-            let h = (r.bottom - r.top - 4).max(20);
-            let i = (((ICON_MAX as f32) * scale).round() as i32)
-                .min(h - 4)
-                .max(14);
-            (h, i)
-        }
+    // —— 朝向 / 贴哪条边 ——
+    // Dock 模式（主界面浮在桌面上）：贴哪条边由设置里选定，不再「拖到哪贴哪」。
+    // 选的那条边正好是 Windows 任务栏时自动让位（换一条能用的），两家不抢同一条边。
+    let dock = if cfg.bar.desktop {
+        Some(dock_edge_of(cfg.bar.dock).free_dock(crate::taskbar::edge()))
+    } else {
+        None
+    };
+    let home = cfg.bar.x == 0 && cfg.bar.y == 0;
+    let area = float_area(&mon);
+    let edge = match &strip {
+        Some(st) => Some(st.edge),
         None => {
-            let i = (((ICON_MAX as f32) * scale).round() as i32).max(16);
-            (i + PAD_Y * 2, i)
+            if dock.is_some() {
+                dock
+            } else {
+                // 任务栏模式但拿不到任务栏条（自动隐藏 / 过渡态）：退回旧的
+                // 「拖到哪贴哪」判定。
+                // 浮着时用「锚点 + 上一次的尺寸」试算贴边：直接拿最终矩形当输入会
+                // 自己推自己（竖排会改宽窄，宽窄又改贴边判定）。
+                let (pw, ph) = {
+                    let s = state().lock().unwrap();
+                    (s.win_w.max(1), s.win_h.max(1))
+                };
+                let (px, py) = if home {
+                    (
+                        area.left + (area.right - area.left - pw) / 2,
+                        area.bottom - ph,
+                    )
+                } else {
+                    (cfg.bar.x, cfg.bar.y)
+                };
+                dock_edge(
+                    &mon,
+                    &area,
+                    crate::taskbar::strip().map(|s| s.edge),
+                    px,
+                    py,
+                    pw,
+                    ph,
+                )
+            }
         }
     };
-    let text_px = match &strip {
-        // 参考软件：名称字号 = 任务栏厚度 × 0.30（任务栏厚度就是物理像素，
-        // 各缩放比例下都不用再乘一次 scale）
-        Some(r) => (((r.bottom - r.top) as f32) * TEXT_RATIO).round() as i32,
-        // 桌面模式没有任务栏可量：按参考里「文字 / 图标」的比例换算
-        None => ((icon as f32) * (TEXT_RATIO / ICON_RATIO)).round() as i32,
-    }
-    .max(9);
+    let vertical = edge.map(|e| e.vertical()).unwrap_or(false);
+
+    // —— 尺寸 ——
+    // 厚度 = 任务栏那条的厚（横排是高度、竖排是宽度）。浮着时自己算。
+    let thick = strip.as_ref().map(|st| {
+        if st.edge.vertical() {
+            st.rect.right - st.rect.left
+        } else {
+            st.rect.bottom - st.rect.top
+        }
+    });
+    // 图标边长 + 名称字号：横排、竖排、Dock 全部走这一个函数
+    let (icon, text_px) = icon_and_text(
+        thick,
+        scale,
+        vertical,
+        dock.is_some(),
+        cfg.bar.dock_icon_px(),
+    );
+    // 竖排一段：图标 + 间距 + 一行字 + 上下内边距
+    let line_h = text_px + 3;
+    let seg_h = icon + GAP + line_h + PAD_Y * 2;
+    // 两个字大概多宽（竖排整条的宽度至少要放得下名字）
+    let label_w = if cfg.bar_hide_label {
+        0
+    } else {
+        text_px * LABEL_CHARS as i32 + 2
+    };
+    // 垂直于那条边的厚度
+    let thin = match thick {
+        Some(t) => (t - 4).max(20),
+        // Dock 竖排的图标被放大过，内边距按图标大小给，不然会顶着两侧
+        None if vertical => label_w.max(icon) + (icon / 4).max(PAD_X * 2),
+        None => icon + PAD_Y * 2,
+    };
 
     // —— 分段 ——
     let mut segs: Vec<Seg> = cfg
         .boxes
         .iter()
-        .map(|b| Seg {
-            id: b.id.clone(),
-            icon: load_seg_icon(b),
-            x: 0,
-            w: 0,
-            label: if cfg.bar_hide_label {
+        .map(|b| {
+            let label: String = if cfg.bar_hide_label {
                 String::new()
             } else {
                 b.name.chars().take(LABEL_CHARS).collect()
-            },
+            };
+            // 竖排时隐藏名称的分段只要图标那么高，别留一行字的位置
+            let h = if !vertical {
+                thin
+            } else if label.is_empty() {
+                icon + PAD_Y * 2
+            } else {
+                seg_h
+            };
+            Seg {
+                id: b.id.clone(),
+                icon: load_seg_icon(b),
+                x: 0,
+                y: 0,
+                w: if vertical { thin } else { 0 },
+                h,
+                label,
+            }
         })
         .collect();
-    for s in &mut segs {
-        s.w = seg_width(&s.label, icon, text_px);
+    if !vertical {
+        for s in &mut segs {
+            s.w = seg_width(&s.label, icon, text_px);
+        }
     }
 
-    // —— 可用宽度 ——
-    let max_w = match &strip {
+    // —— 沿轴线的预算 ——
+    let max_main = match &strip {
         Some(_) => (slot.1 - slot.0).max(80),
+        None if vertical => (mon.work_height() - SCREEN_MARGIN * 2).max(120),
         None => (mon.work_width() - SCREEN_MARGIN * 2).max(120),
     };
-    // 预算里只留左右内边距（「+」已去掉，新建收纳盒走右键菜单）
-    let budget = (max_w - PAD_X * 2).max(40);
+    let pad_main = if vertical { PAD_Y * 2 } else { PAD_X * 2 };
+    // 预算里只留两头内边距（「+」已去掉，新建收纳盒走右键菜单）
+    let budget = (max_main - pad_main).max(40);
 
     // —— 挑出可见的那几段 ——
     let scroll0 = state().lock().unwrap().scroll.min(segs.len());
     let (sc, count) = if segs.is_empty() {
         (0, 0)
-    } else if width_of(&segs) <= budget {
+    } else if main_len_of(&segs, vertical) <= budget {
         (0, segs.len())
     } else {
-        let c0 = fit_count(&segs, 0, budget);
+        let c0 = fit_count(&segs, 0, budget, vertical);
         let mut sc = scroll0.min(segs.len().saturating_sub(1));
-        let mut c = fit_count(&segs, sc, budget);
+        let mut c = fit_count(&segs, sc, budget, vertical);
         // 滚到末尾时窗口会变空：改成停在「最后 c0 段」，只要放得下
         if c < c0 && segs.len() > c0 {
             let alt = segs.len() - c0;
-            if width_of(&segs[alt..alt + c0]) <= budget {
+            if main_len_of(&segs[alt..alt + c0], vertical) <= budget {
                 sc = alt;
                 c = c0;
             }
@@ -1183,42 +1408,168 @@ fn layout_and_paint() {
         (sc, c)
     };
 
-    // 给可见的段排位置
-    let mut x = PAD_X;
+    // 给可见的段排位置：沿轴线依次排开，另一个方向铺满整条
+    let pad_half = pad_main / 2;
+    let mut m = pad_half;
     for k in 0..count {
         let i = sc + k;
-        segs[i].x = x;
-        x += segs[i].w;
+        if vertical {
+            segs[i].x = 0;
+            segs[i].y = m;
+            segs[i].w = thin;
+            m += segs[i].h;
+        } else {
+            segs[i].x = m;
+            segs[i].y = 0;
+            segs[i].h = thin;
+            m += segs[i].w;
+        }
     }
-    let used = x - PAD_X;
-    let win_w = PAD_X * 2 + used;
+    let used = (m - pad_half).max(0);
+    let (win_w, win_h) = if vertical {
+        (thin, pad_main + used)
+    } else {
+        (pad_main + used, thin)
+    };
+    let main_size = if vertical { win_h } else { win_w };
 
     // —— 位置 ——
     let (screen_x, screen_y) = match &strip {
-        // 左端贴任务栏左侧，右端随内容伸缩。用户拖过的话按拖出来的偏移往右挪，
-        // 但不许越过左边界，也不许压到托盘上（宽度挤不下时就停在能放的最右位置）。
-        Some(r) => {
-            let right = crate::taskbar::tray_left().unwrap_or(r.right - 24) - 4;
-            let max_x = (right - win_w).max(hard_left);
-            let x = (slot.0 + cfg.bar.drag_dx).clamp(hard_left, max_x);
-            (x, r.top + 2)
+        // 起点贴任务栏那一侧的起点，长度随内容伸缩。用户拖过的话按拖出来的偏移
+        // 沿轴线挪，但不许越过开始按钮、也不许压到托盘上。
+        Some(st) => {
+            let r = st.rect;
+            let (lo, hi) = crate::taskbar::limits(st.edge).unwrap_or(slot);
+            let main_max = (hi - main_size).max(lo);
+            let main = (slot.0 + cfg.bar.drag_dx).clamp(lo, main_max);
+            if vertical {
+                (r.left + 2, main)
+            } else {
+                (main, r.top + 2)
+            }
+        }
+        None if dock.is_some() => {
+            // Dock 模式：位置由设置里选的那条边决定，永远贴着它、沿边居中
+            // （用户沿边拖过就按记下的坐标放）。这条边一直向系统登记预留带，
+            // 最大化窗口会停在带的外侧，不会盖住长条。
+            let e = edge.unwrap_or(geom::Edge::Bottom);
+            let t = if e.vertical() { win_w } else { win_h };
+            let band = if !settling && keep {
+                crate::appbar::reserve(hwnd, &mon.rect, e, t)
+            } else {
+                crate::appbar::release();
+                None
+            };
+            // 拿不到系统给的带子（全屏应用让位 / 切屏过渡）就按屏幕边自己算一条同尺寸的
+            let b = band.unwrap_or_else(|| crate::appbar::band_rect(&mon.rect, e, t));
+            let mut rect = if e.vertical() {
+                let y = if home {
+                    b.top + (b.bottom - b.top - win_h) / 2
+                } else {
+                    cfg.bar.y
+                };
+                let left = if e == geom::Edge::Left {
+                    b.left
+                } else {
+                    b.right - win_w
+                };
+                RECT {
+                    left,
+                    top: y,
+                    right: left + win_w,
+                    bottom: y + win_h,
+                }
+            } else {
+                let x = if home {
+                    b.left + (b.right - b.left - win_w) / 2
+                } else {
+                    cfg.bar.x
+                };
+                let top = if e == geom::Edge::Bottom {
+                    b.bottom - win_h
+                } else {
+                    b.top
+                };
+                RECT {
+                    left: x,
+                    top,
+                    right: x + win_w,
+                    bottom: top + win_h,
+                }
+            };
+            geom::clamp_to_work(&mut rect, &b);
+            (rect.left, rect.top)
         }
         None => {
-            // 浮在桌面上：配置里记的是左上角；没记过（0,0）就落在
-            // 任务栏上边缘（工作区下沿）、屏幕水平中间
-            let (mut px, mut py) = (cfg.bar.x, cfg.bar.y);
-            if px == 0 && py == 0 {
-                px = mon.work.left + (mon.work_width() - win_w) / 2;
-                py = mon.work.bottom - win_h;
-            }
-            let mut rect = RECT {
-                left: px,
-                top: py,
-                right: px + win_w,
-                bottom: py + win_h,
+            // 任务栏模式但任务栏条取不到（自动隐藏 / 过渡态）时的「拖到哪贴哪」：
+            // 贴着边 → 登记预留带；拖离 → 撤销，不在屏幕上留空白。
+            let band = match edge {
+                Some(e) if !settling && keep => {
+                    let t = if e.vertical() { win_w } else { win_h };
+                    crate::appbar::reserve(hwnd, &mon.rect, e, t)
+                }
+                _ => {
+                    crate::appbar::release();
+                    None
+                }
             };
-            geom::clamp_to_work(&mut rect, &mon.work);
-            (rect.left, rect.top)
+            match band {
+                // 预留成功：长条坐在预留带里，垂直于边的那一维贴死
+                Some(b) => {
+                    let mut rect = if vertical {
+                        let y = if home {
+                            b.top + (b.bottom - b.top - win_h) / 2
+                        } else {
+                            cfg.bar.y
+                        };
+                        RECT {
+                            left: b.left,
+                            top: y,
+                            right: b.left + win_w,
+                            bottom: y + win_h,
+                        }
+                    } else {
+                        let x = if home {
+                            b.left + (b.right - b.left - win_w) / 2
+                        } else {
+                            cfg.bar.x
+                        };
+                        RECT {
+                            left: x,
+                            top: b.top,
+                            right: x + win_w,
+                            bottom: b.top + win_h,
+                        }
+                    };
+                    geom::clamp_to_work(&mut rect, &b);
+                    // 停靠后的实际位置写回配置：下次布局拿它当锚点判断「还贴着
+                    // 哪条边」。不写的话，右边缘一改成竖排（宽度从几百变几十），
+                    // 用旧宽度算出来的左沿就离右边很远了，下一轮判定成「不贴边」，
+                    // 长条立刻变回横排再贴回去 —— 横竖来回横跳。
+                    if !home && (cfg.bar.x != rect.left || cfg.bar.y != rect.top) {
+                        let mut g = app().cfg.lock().unwrap();
+                        g.bar.x = rect.left;
+                        g.bar.y = rect.top;
+                        crate::config::save(&g);
+                    }
+                    (rect.left, rect.top)
+                }
+                None => {
+                    let (mut px, mut py) = (cfg.bar.x, cfg.bar.y);
+                    if home {
+                        px = area.left + (area.right - area.left - win_w) / 2;
+                        py = area.bottom - win_h;
+                    }
+                    let mut rect = RECT {
+                        left: px,
+                        top: py,
+                        right: px + win_w,
+                        bottom: py + win_h,
+                    };
+                    geom::clamp_to_work(&mut rect, &area);
+                    (rect.left, rect.top)
+                }
+            }
         }
     };
 
@@ -1256,6 +1607,9 @@ fn layout_and_paint() {
         s.icon = icon;
         s.text_px = text_px;
         s.in_bar = strip.is_some();
+        s.edge = edge;
+        s.dock = dock;
+        s.vertical = vertical;
         s.origin = POINT {
             x: screen_x,
             y: screen_y,
@@ -1301,7 +1655,7 @@ fn layout_and_paint() {
 fn paint(hwnd: HWND, w: i32, h: i32) {
     // 锁的顺序统一成「先 cfg 后 state」，别和别处反着来形成死锁
     let cfg = app().cfg.lock().unwrap().clone();
-    let (segs, scroll, hover, icon, text_px) = {
+    let (segs, scroll, hover, icon, text_px, vertical) = {
         let s = state().lock().unwrap();
         (
             s.segs.clone(),
@@ -1309,6 +1663,7 @@ fn paint(hwnd: HWND, w: i32, h: i32) {
             s.hover,
             s.icon,
             s.text_px,
+            s.vertical,
         )
     };
     let bg = crate::util::parse_hex(&cfg.box_bg).unwrap_or((0x5A, 0x60, 0x6B));
@@ -1316,65 +1671,114 @@ fn paint(hwnd: HWND, w: i32, h: i32) {
     let fg = crate::theme::text_on(bg);
 
     let mut canvas = Canvas::new(w, h);
-    // 底板：整条一个胶囊（圆角半径 = 高度的一半，看起来就是个药丸）
-    let radius = (h as f32 / 2.0).min(20.0);
+    // 底板：整条一个胶囊（圆角半径 = 短边的一半，看起来就是个药丸）
+    let radius = ((if vertical { w } else { h }) as f32 / 2.0).min(20.0);
     canvas.fill_round_rect(0, 0, w, h, radius, bg, 255);
     // 长条底板是实心的，名字可以走 ClearType 直出（和旧版一样锐）
     crate::render::set_text_mode(bg, true);
 
     // 悬停高亮
     if let Some(hv) = hover {
-        let (hx, hw) = match hv {
+        let rect = match hv {
             Hover::Seg(i) => match segs.get(i) {
-                Some(s) if i >= scroll => (s.x, s.w),
-                _ => (0, 0),
+                Some(s) if i >= scroll => Some((s.x, s.y, s.w, s.h)),
+                _ => None,
             },
         };
-        if hw > 4 {
-            // 悬停底色按底板反着来：浅底压墨、深底压白。
-            // 原来写死「白色 26」，浅色底板上等于没画（用户截图里浅灰长条几乎看不到悬停），
-            // 深色底板上也偏淡，所以顺手把透明度提了一档。
-            canvas.fill_round_rect(hx + 2, 2, hw - 4, h - 4, radius.min(12.0), fg, 40);
+        if let Some((hx, hy, hw, hh)) = rect {
+            if hw > 4 && hh > 4 {
+                // 悬停底色按底板反着来：浅底压墨、深底压白。
+                // 原来写死「白色 26」，浅色底板上等于没画（用户截图里浅灰长条几乎看不到悬停），
+                // 深色底板上也偏淡，所以顺手把透明度提了一档。
+                canvas.fill_round_rect(
+                    hx + 2,
+                    hy + 2,
+                    hw - 4,
+                    hh - 4,
+                    radius.min(12.0),
+                    fg,
+                    40,
+                );
+            }
         }
     }
 
-    // 每个分段：左边一个图标，右边最多两个汉字
-    let icon_y = (h - icon) / 2;
+    // 每个分段：横排是「左图标 + 右两字」，竖排是「上图标 + 下两字」
     for seg in segs.iter().skip(scroll) {
-        if seg.x <= 0 {
+        if seg.w <= 0 || seg.h <= 0 {
             continue; // 滚出可视区的段不画
         }
-        // 隐藏名称时分段里只有图标：居中放，两边的留白才一样宽
-        let icon_x = if seg.label.is_empty() {
-            seg.x + (seg.w - icon) / 2
-        } else {
-            seg.x + PAD_X
-        };
-        match &seg.icon {
-            Some(img) => {
-                let tmp = fit_icon(img, icon);
-                canvas.blend_icon(
-                    icon_x + (icon - tmp.w) / 2,
-                    icon_y + (icon - tmp.h) / 2,
-                    &tmp,
-                );
+        if !vertical {
+            // 横排：图标在左，隐藏名称时居中
+            let icon_y = seg.y + (seg.h - icon) / 2;
+            let icon_x = if seg.label.is_empty() {
+                seg.x + (seg.w - icon) / 2
+            } else {
+                seg.x + PAD_X
+            };
+            draw_icon(&mut canvas, seg, icon_x, icon_y, icon);
+            if !seg.label.is_empty() {
+                if let Some(txt) = crate::render::bar_text(&seg.label, text_px) {
+                    let tx = icon_x + icon + GAP;
+                    let ty = seg.y + (seg.h - txt.h) / 2;
+                    draw_label(&mut canvas, &seg.label, text_px, bg, fg, tx, ty);
+                }
             }
-            None => draw_default_icon(&mut canvas, icon_x, icon_y, icon),
-        }
-        if !seg.label.is_empty() {
-            // 参考软件的任务栏样式：微软雅黑 600、字号 = 任务栏厚度 × 0.30
-            if let Some(txt) = crate::render::bar_text(&seg.label, text_px) {
-                let tx = icon_x + icon + GAP;
-                let ty = (h - txt.h) / 2;
-                match crate::render::bar_text_on(&seg.label, text_px, bg, fg) {
-                    Some(t) => canvas.blit_text_on(tx, ty, &t),
-                    None => canvas.blend_text(tx, ty, &txt.bmp, fg),
+        } else {
+            // 竖排：图标在上、名字在下，两样都水平居中；没名字时图标垂直居中。
+            //
+            // 居中按**墨迹**算，不按 `txt.w`：GDI 对中文会多报一截尾宽
+            // （12px 的「系统」量 33px、墨迹只有 26px），按 `w` 居中就整体偏左。
+            let icon_x = seg.x + (seg.w - icon) / 2;
+            let icon_y = if seg.label.is_empty() {
+                seg.y + (seg.h - icon) / 2
+            } else {
+                seg.y + PAD_Y
+            };
+            draw_icon(&mut canvas, seg, icon_x, icon_y, icon);
+            if !seg.label.is_empty() {
+                if let Some(txt) = crate::render::bar_text(&seg.label, text_px) {
+                    let tx = label_x_centered(seg.x, seg.w, &txt);
+                    let ty = icon_y + icon + GAP;
+                    draw_label(&mut canvas, &seg.label, text_px, bg, fg, tx, ty);
                 }
             }
         }
     }
 
     crate::render::push_layered(hwnd, &canvas);
+}
+
+/// 画一段的图标（自定义图标优先，没有就画内置收纳盒）
+fn draw_icon(canvas: &mut Canvas, seg: &Seg, x: i32, y: i32, size: i32) {
+    match &seg.icon {
+        Some(img) => {
+            let tmp = fit_icon(img, size);
+            canvas.blend_icon(x + (size - tmp.w) / 2, y + (size - tmp.h) / 2, &tmp);
+        }
+        None => draw_default_icon(canvas, x, y, size),
+    }
+}
+
+/// 画名字：有 ClearType 直出版本就贴图，没有就普通混合
+fn draw_label(canvas: &mut Canvas, label: &str, text_px: i32, bg: (u8, u8, u8), fg: (u8, u8, u8), x: i32, y: i32) {
+    match crate::render::bar_text_on(label, text_px, bg, fg) {
+        Some(t) => canvas.blit_text_on(x, y, &t),
+        None => {
+            if let Some(txt) = crate::render::bar_text(label, text_px) {
+                canvas.blend_text(x, y, &txt.bmp, fg);
+            }
+        }
+    }
+}
+
+/// 竖排名字的左上角 x：按**墨迹**居中，不按 `txt.w`。
+///
+/// `GetTextExtentPoint32W` 对中文会多报一截尾宽（12px 的「系统」量出 33px，
+/// 实际墨迹只有 26px，多出来的全在右边），拿它居中名字会整体偏左 3~4 像素 ——
+/// 用户反馈的「竖排名字不居中」就是这个。
+fn label_x_centered(seg_x: i32, seg_w: i32, txt: &crate::render::Text) -> i32 {
+    seg_x + (seg_w - txt.ink_w()) / 2 - txt.ink_l
 }
 
 /// 图标等比缩放到不超过 size（不放大）
@@ -1435,36 +1839,62 @@ fn cursor_pos() -> POINT {
 
 /// 拖动时的目标位置（屏幕坐标）
 ///
-/// `delta` 是鼠标从按下那一刻起走过的**屏幕**位移。在任务栏里只能左右挪，
-/// 纵向锁死，右沿也不许压到托盘图标；浮在桌面上时可以在整块工作区里挪，
-/// 靠近边缘就吸过去。
+/// `delta` 是鼠标从按下那一刻起走过的**屏幕**位移。在任务栏里只能沿轴线挪
+/// （横排左右、竖排上下），另一维锁死，尽头也不许压到托盘；浮在桌面上时可以
+/// 在整块可用区里挪，靠近边缘就吸过去。
 fn drag_target(
     press_origin: POINT,
     delta: POINT,
     win_w: i32,
     win_h: i32,
     in_bar: bool,
+    vertical: bool,
+    dock: Option<geom::Edge>,
 ) -> POINT {
     let mut nx = press_origin.x + delta.x;
-    let mut ny = if in_bar {
+    let mut ny = if (in_bar || dock.is_some()) && !vertical {
         press_origin.y
     } else {
         press_origin.y + delta.y
     };
     if in_bar {
         if let Some((lo, hi)) = drag_limits() {
-            // 长条比能放的地方还宽时（lo > hi - 宽），就贴着左边放
-            let max_x = (hi - win_w).max(lo);
-            nx = nx.clamp(lo, max_x);
+            // 长条比能放的地方还长时（lo > hi - 长度），就贴着起点放
+            let mut ny = ny;
+            let mut nx = nx;
+            if vertical {
+                ny = ny.clamp(lo, (hi - win_h).max(lo));
+                nx = press_origin.x;
+            } else {
+                nx = nx.clamp(lo, (hi - win_w).max(lo));
+                ny = press_origin.y;
+            }
+            return POINT { x: nx, y: ny };
         }
         return POINT { x: nx, y: ny };
     }
-    // 桌面模式：先把长条夹进光标所在屏的工作区，再看边缘要不要吸。
-    // 工作区左/上/右沿就是屏幕边缘，下沿就是任务栏上沿 —— 一套坐标同时覆盖
-    // 「屏幕边缘」和「任务栏边缘」两种吸附。夹紧已经覆盖了拖过头的情况，
+    // Dock 模式：位置由「贴哪条边」定死，只允许沿边挪（垂直于边的那一维锁死）
+    if let Some(e) = dock {
+        let mon = geom::work_area_at(nx + win_w / 2, ny + win_h / 2);
+        let work = float_area(&mon);
+        return if e.vertical() {
+            POINT {
+                x: press_origin.x,
+                y: ny.clamp(work.top, (work.bottom - win_h).max(work.top)),
+            }
+        } else {
+            POINT {
+                x: nx.clamp(work.left, (work.right - win_w).max(work.left)),
+                y: press_origin.y,
+            }
+        };
+    }
+    // 桌面浮动：先把长条夹进光标所在屏的可用区，再看边缘要不要吸。
+    // 可用区四条边就是屏幕边（或别人占掉的边），一套坐标同时覆盖
+    // 「屏幕边缘」和「停靠边缘」两种吸附。夹紧已经覆盖了拖过头的情况，
     // 吸合只负责「还差一点点」的近距离。
     let mon = geom::work_area_at(nx + win_w / 2, ny + win_h / 2);
-    let work = mon.work;
+    let work = float_area(&mon);
     let max_x = (work.right - win_w).max(work.left);
     let max_y = (work.bottom - win_h).max(work.top);
     nx = nx.clamp(work.left, max_x);
@@ -1501,15 +1931,17 @@ fn move_to(hwnd: HWND, p: POINT) {
 }
 
 fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
-    let (pressed, press_screen, press_origin, in_bar, win_w, win_h) = {
+    let (pressed, press_screen, press_origin, in_bar, vertical, win_w, win_h, dock) = {
         let s = state().lock().unwrap();
         (
             s.pressed,
             s.press_screen,
             s.press_origin,
             s.in_bar,
+            s.vertical,
             s.win_w,
             s.win_h,
+            s.dock,
         )
     };
     if pressed {
@@ -1526,7 +1958,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             // 还没越过拖动阈值：先别动窗口，否则点一下也会把长条挪走两像素
             return;
         }
-        let target = drag_target(press_origin, delta, win_w, win_h, in_bar);
+        let target = drag_target(press_origin, delta, win_w, win_h, in_bar, vertical, dock);
         // 位置没变就别再挪窗口 —— 贴着边界拖的时候每挪一次都是白折腾
         let changed = s.origin.x != target.x || s.origin.y != target.y;
         s.origin = target;
@@ -1606,15 +2038,17 @@ fn on_mouse_up(x: i32, y: i32) {
     }
     if moved {
         // 松手时按当前指针位置再收一次尾，别让最后几像素留在后面
-        let (press_origin, press_screen, in_bar, win_w, win_h, hwnd) = {
+        let (press_origin, press_screen, in_bar, vertical, win_w, win_h, hwnd, dock) = {
             let s = state().lock().unwrap();
             (
                 s.press_origin,
                 s.press_screen,
                 s.in_bar,
+                s.vertical,
                 s.win_w,
                 s.win_h,
                 s.hwnd,
+                s.dock,
             )
         };
         let cur = cursor_pos();
@@ -1622,7 +2056,7 @@ fn on_mouse_up(x: i32, y: i32) {
             x: cur.x - press_screen.x,
             y: cur.y - press_screen.y,
         };
-        let target = drag_target(press_origin, delta, win_w, win_h, in_bar);
+        let target = drag_target(press_origin, delta, win_w, win_h, in_bar, vertical, dock);
         {
             let mut s = state().lock().unwrap();
             s.origin = target;
@@ -1633,14 +2067,20 @@ fn on_mouse_up(x: i32, y: i32) {
         // 拖动结束：把新位置写回配置
         let origin = target;
         if in_bar {
-            // 记的是「相对贴着任务栏左侧的默认位置往右挪了多少」——
-            // 基准取左边，托盘宽度变了（时钟字体、通知图标增减）位置才不会跑偏
-            let dx = drag_limits()
-                .map(|(lo, _hi)| origin.x - lo)
+            // 记的是「相对任务栏轴线起点的偏移」（横排是往右，竖排是往下）——
+            // 基准取起点，托盘宽度变了（时钟字体、通知图标增减）位置才不会跑偏
+            let d = drag_limits()
+                .map(|(lo, _hi)| {
+                    if vertical {
+                        origin.y - lo
+                    } else {
+                        origin.x - lo
+                    }
+                })
                 .unwrap_or(0)
                 .max(0);
             let mut g = app().cfg.lock().unwrap();
-            g.bar.drag_dx = dx;
+            g.bar.drag_dx = d;
             crate::config::save(&g);
         } else {
             let mut g = app().cfg.lock().unwrap();
@@ -1660,24 +2100,34 @@ fn on_mouse_up(x: i32, y: i32) {
     crate::panel::close();
 }
 
-/// 打开某个分段的弹出面板
+/// 打开某个分段的弹出面板（只有鼠标点击这一种入口）
 pub fn open_panel(idx: usize) {
-    let (id, seg_x, seg_w, bar) = {
+    open_panel_from(idx)
+}
+
+fn open_panel_from(idx: usize) {
+    let (id, seg, bar, edge) = {
         let s = state().lock().unwrap();
         if idx >= s.segs.len() {
             log::info(&format!("open_panel: 越界 idx={idx}"));
             return;
         }
+        let g = &s.segs[idx];
         (
-            s.segs[idx].id.clone(),
-            s.segs[idx].x,
-            s.segs[idx].w,
+            g.id.clone(),
+            RECT {
+                left: g.x,
+                top: g.y,
+                right: g.x + g.w,
+                bottom: g.y + g.h,
+            },
             RECT {
                 left: s.origin.x,
                 top: s.origin.y,
                 right: s.origin.x + s.win_w,
                 bottom: s.origin.y + s.win_h,
             },
+            s.edge,
         )
     };
     // 面板已经开着这个盒子 → 再点一次就是收起来
@@ -1685,10 +2135,10 @@ pub fn open_panel(idx: usize) {
         crate::panel::close();
         return;
     }
-    crate::panel::open(&id, seg_x, seg_w, &bar);
+    crate::panel::open(&id, &seg, &bar, edge);
 }
 
-/// 滚轮横向滚动
+/// 滚轮沿轴线滚动（横排是左右，竖排是上下）
 fn scroll_by(delta: i32) {
     let next = {
         let mut s = state().lock().unwrap();
@@ -1828,9 +2278,19 @@ pub fn hide() {
         s.keep = false;
         s.raised_for_desktop = false;
     }
+    // 主界面收起来了，底部那条预留带也要还回去，不然屏幕上留一条空不出来
+    crate::appbar::release();
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+/// 让下一次 tick 无条件重排。
+///
+/// 外壳关于预留带的回调（全屏应用开关、别的工具栏挪位）在窗口过程里同步进来，
+/// 不适合在那儿直接重排，标一下让下一秒的 tick 干。
+pub fn request_relayout() {
+    state().lock().unwrap().layout_sig.clear();
 }
 
 /// 每秒滴答：显示器布局或任务栏变了就重新排一次
@@ -1875,16 +2335,19 @@ pub fn on_tick() {
         })
         .collect::<Vec<_>>()
         .join("|");
-    // 任务栏的位置/托盘区变了，胶囊的可排范围也跟着变
-    if let Some(r) = crate::taskbar::strip() {
+    // 任务栏在哪条边、那条有多厚、两头让到哪儿，都是重排的依据 ——
+    // 任务栏被用户拖到另一条边时全靠这段差异触发重排
+    if let Some(st) = crate::taskbar::strip() {
+        let (lo, hi) = crate::taskbar::limits(st.edge).unwrap_or((-1, -1));
         sig.push_str(&format!(
-            "|tb:{},{},{},{}:{}:{}",
-            r.left,
-            r.top,
-            r.right,
-            r.bottom,
-            crate::taskbar::left_limit().unwrap_or(-1),
-            crate::taskbar::tray_left().unwrap_or(-1)
+            "|tb:{:?}:{},{},{},{}:{}:{}",
+            st.edge,
+            st.rect.left,
+            st.rect.top,
+            st.rect.right,
+            st.rect.bottom,
+            lo,
+            hi
         ));
     }
     let changed = {
@@ -1973,16 +2436,167 @@ fn on_screen(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::need_topmost;
+    use super::*;
 
-    /// 桌面模式下没勾「置顶」时不该进置顶带 —— 以前 `reassert` 无条件
+    fn mon(work: RECT) -> geom::Monitor {
+        geom::Monitor {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work,
+            scale: 100,
+            primary: true,
+        }
+    }
+
+    /// Dock 模式下没勾「置顶」时不该进置顶带 —— 以前 `reassert` 无条件
     /// `HWND_TOPMOST`，被系统藏过一次（切虚拟桌面 / Win+D / 锁屏恢复）
     /// 就永久置顶，盖住所有窗口。
     #[test]
-    fn 桌面模式没勾置顶不进置顶带() {
+    fn dock模式没勾置顶不进置顶带() {
         assert!(!need_topmost(false, false));
         assert!(need_topmost(false, true));
         assert!(need_topmost(true, false));
         assert!(need_topmost(true, true));
+    }
+
+    /// 四条边都能停靠：贴着哪条边就返回哪条
+    #[test]
+    fn 四条边都能停靠() {
+        let m = mon(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
+        let a = m.work;
+        // 底：窗口下沿贴屏幕底
+        assert_eq!(
+            dock_edge(&m, &a, None, 300, 1020, 400, 60),
+            Some(geom::Edge::Bottom)
+        );
+        // 顶：上沿贴屏幕顶
+        assert_eq!(
+            dock_edge(&m, &a, None, 300, 4, 400, 60),
+            Some(geom::Edge::Top)
+        );
+        // 左：左沿贴屏幕左
+        assert_eq!(
+            dock_edge(&m, &a, None, 3, 400, 32, 300),
+            Some(geom::Edge::Left)
+        );
+        // 右：右沿贴屏幕右
+        assert_eq!(
+            dock_edge(&m, &a, None, 1885, 400, 32, 300),
+            Some(geom::Edge::Right)
+        );
+        // 中间：哪条都不贴
+        assert_eq!(dock_edge(&m, &a, None, 600, 400, 400, 60), None);
+    }
+
+    /// 那条边被别人占了（任务栏在工作区里留了缺口）就不能停靠，
+    /// 否则会在同一条边上跟任务栏抢地方
+    #[test]
+    fn 被占的边不停靠() {
+        // 底部任务栏占了 48px：工作区下沿变成 1032
+        let m = mon(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        });
+        let a = m.work;
+        assert_eq!(dock_edge(&m, &a, Some(geom::Edge::Bottom), 300, 1020, 400, 60), None);
+        // 左边不关它的事，照样能停
+        assert_eq!(
+            dock_edge(&m, &a, Some(geom::Edge::Bottom), 3, 400, 32, 300),
+            Some(geom::Edge::Left)
+        );
+    }
+
+    /// 竖排的预算按「高」算，横排按「宽」算 —— 竖条里放不下的盒子要能滚动
+    fn seg(w: i32, h: i32) -> Seg {
+        Seg {
+            id: String::new(),
+            icon: None,
+            x: 0,
+            y: 0,
+            w,
+            h,
+            label: String::new(),
+        }
+    }
+
+    #[test]
+    fn 竖排按高度算预算() {
+        let segs = [seg(60, 50), seg(60, 50), seg(60, 50)];
+        assert_eq!(main_len_of(&segs, true), 150);
+        assert_eq!(main_len_of(&segs, false), 180);
+        // 120 的预算里竖排放得下 2 个（50+50，第 3 个超了）
+        assert_eq!(fit_count(&segs, 0, 120, true), 2);
+        // 横排同样的预算能放 2 个（60+60）
+        assert_eq!(fit_count(&segs, 0, 120, false), 2);
+        assert_eq!(fit_count(&segs, 0, 100, true), 2);
+        assert_eq!(fit_count(&segs, 0, 100, false), 1);
+    }
+
+    /// 任务栏在左/右时，名字字号必须和底部一模一样。
+    ///
+    /// 用户实测过：底部（任务栏高 40）12px，左侧（任务栏宽 62）14px，一眼就看出大。
+    /// 竖排的「厚度」比横排多一圈内边距，所以两者不能各自乘同一个系数。
+    #[test]
+    fn 竖排字号和横排一致() {
+        for (h, w) in [(40, 62), (40, 44), (48, 70), (60, 82)] {
+            let (hi, ht) = icon_and_text(Some(h), 1.0, false, false, 200);
+            let (vi, vt) = icon_and_text(Some(w), 1.0, true, false, 200);
+            assert_eq!(hi, vi, "任务栏高 {h} / 宽 {w}：图标 {hi} vs {vi}");
+            assert_eq!(ht, vt, "任务栏高 {h} / 宽 {w}：字号 {ht}px vs {vt}px");
+        }
+    }
+
+    /// 竖排名字必须**看起来**居中：量宽比墨迹宽，按量宽居中会偏左
+    ///
+    /// 用户截图实测：38px 宽的 Dock 条里，「系统」墨迹落在 2..28，左边 2px、右边 9px。
+    #[test]
+    fn 竖排名字按墨迹居中() {
+        for px in [12, 14] {
+            let txt = crate::render::bar_text("系统", px).expect("GDI 能画出中文");
+            // 前提：量宽确实比墨迹宽（否则这条测试就没意义了）
+            assert!(txt.w > txt.ink_w(), "px={px}: 量宽 {} 应当大于墨迹 {}", txt.w, txt.ink_w());
+            for w in [px * 2 + 2, 38, 61] {
+                let x = label_x_centered(0, w, &txt);
+                let ink_center = x + txt.ink_l + txt.ink_w() / 2;
+                assert!(
+                    (ink_center - w / 2).abs() <= 1,
+                    "px={px} 宽 {w}: 墨迹中心 {ink_center} 应当压在 {0}",
+                    w / 2
+                );
+                // 墨迹不许被两边裁掉
+                assert!(x + txt.ink_l >= 0, "px={px} 宽 {w}: 左边裁了");
+                assert!(x + txt.ink_r < w, "px={px} 宽 {w}: 右边裁了");
+            }
+        }
+    }
+
+    /// Dock 模式贴左/右时图标按滑块给的**像素**走，字号保持不变（用户只要求放大图标）
+    #[test]
+    fn dock竖排图标按像素定大小字号不变() {
+        let (icon0, text0) = icon_and_text(None, 1.0, true, false, 200);
+        assert_eq!(icon0, 26);
+        assert_eq!(text0, 12);
+        // 滑块给多少像素就是多少，不再按基准倍数算
+        for px in [crate::config::DOCK_ICON_MIN, 24, 40, crate::config::DOCK_ICON_MAX] {
+            let (i, t) = icon_and_text(None, 1.0, true, true, px);
+            assert_eq!(i, px as i32);
+            assert_eq!(t, text0, "字号不跟着图标变");
+        }
+        // 高 DPI 屏上也还是这个像素数：用户是按像素调的，不该再乘一次屏缩放
+        assert_eq!(icon_and_text(None, 1.5, true, true, 40).0, 40);
+        // 横排、任务栏模式都不受影响
+        assert_eq!(icon_and_text(None, 1.0, false, false, 40).0, icon0);
+        assert_eq!(icon_and_text(Some(40), 1.0, false, false, 40).0, 26);
     }
 }

@@ -35,6 +35,51 @@ pub struct BoxConfig {
     pub order: Vec<String>,
 }
 
+/// Dock 模式下长条贴哪条屏幕边。
+///
+/// 只有「Dock 模式」（`bar.desktop == true`，主界面浮在桌面上）才用得上；
+/// 任务栏模式时长条嵌在任务栏里，位置由任务栏决定。
+/// 选左 / 右时长条自动改成竖排（图标在上、名字在下）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DockSide {
+    Left,
+    #[default]
+    Bottom,
+    Right,
+}
+
+impl DockSide {
+    /// 设置页里的排列顺序 / 也是「被占用了换哪条」的候选顺序
+    pub const ALL: [DockSide; 3] = [DockSide::Left, DockSide::Bottom, DockSide::Right];
+
+    pub fn edge(self) -> crate::geom::Edge {
+        match self {
+            DockSide::Left => crate::geom::Edge::Left,
+            DockSide::Bottom => crate::geom::Edge::Bottom,
+            DockSide::Right => crate::geom::Edge::Right,
+        }
+    }
+
+    pub fn of(edge: crate::geom::Edge) -> Option<DockSide> {
+        match edge {
+            crate::geom::Edge::Left => Some(DockSide::Left),
+            crate::geom::Edge::Bottom => Some(DockSide::Bottom),
+            crate::geom::Edge::Right => Some(DockSide::Right),
+            // 顶部没有 Dock 选项：Dock 是「贴着屏幕边占地方」，顶部要留给窗口标题栏
+            crate::geom::Edge::Top => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DockSide::Left => "屏幕左侧",
+            DockSide::Bottom => "屏幕底部",
+            DockSide::Right => "屏幕右侧",
+        }
+    }
+}
+
 /// 长条自身的状态
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BarConfig {
@@ -60,6 +105,44 @@ pub struct BarConfig {
     /// 主界面浮在桌面上（true）还是嵌进任务栏（false）。默认嵌任务栏。
     #[serde(default)]
     pub desktop: bool,
+    /// Dock 模式下贴哪条屏幕边（左侧 / 底部 / 右侧）。任务栏模式下不生效。
+    #[serde(default)]
+    pub dock: DockSide,
+    /// Dock 模式贴左/右时的**图标边长（像素）**。
+    ///
+    /// 0 = 老配置里没有这个键 → 按默认值算（见 `dock_icon_px`）。
+    /// 老版本这个键存的是百分比（100 / 200 / 300），超出像素范围的值在
+    /// `dock_icon_px` 里按 26px 基准换算回来，不用升 `CONFIG_VERSION`。
+    #[serde(default)]
+    pub dock_icon: u32,
+}
+
+/// Dock 图标大小的取值范围（**像素**）。
+///
+/// 下限 16 = 和任务栏里的小图标差不多（再小就看不成了）；
+/// 上限 64 = 竖排一条宽 80 左右，再大就把屏幕吃掉了。
+pub const DOCK_ICON_MIN: u32 = 16;
+pub const DOCK_ICON_MAX: u32 = 64;
+pub const DOCK_ICON_DEFAULT: u32 = 32;
+
+/// 老配置里百分比换算成像素用的基准图标边长（等于 `bar::ICON_MAX`）
+const DOCK_ICON_LEGACY_BASE: u32 = 26;
+
+impl BarConfig {
+    /// Dock 图标边长（像素）。老配置读到 0 按默认值，越界夹回范围。
+    pub fn dock_icon_px(&self) -> u32 {
+        let v = self.dock_icon;
+        if v == 0 {
+            return DOCK_ICON_DEFAULT;
+        }
+        // 超过像素上限的只可能是老配置里的百分比：100% → 26px、200% → 52px
+        let px = if v > DOCK_ICON_MAX {
+            (v * DOCK_ICON_LEGACY_BASE + 50) / 100
+        } else {
+            v
+        };
+        px.clamp(DOCK_ICON_MIN, DOCK_ICON_MAX)
+    }
 }
 
 /// 盒子坐标是「在哪块显示器布局下记下来的」的参照系（**物理像素**）。
@@ -380,6 +463,14 @@ pub fn load() -> Config {
             // 面板透明度同理：已固定完全不透明，老配置里的 25% / 50% 一律纠正回来。
             if cfg.panel_transparency != default_transparency() {
                 cfg.panel_transparency = default_transparency();
+                save(&cfg);
+            }
+            // Dock 图标大小：老配置没有这个键（0）或还存着百分比、手改越界，
+            // 一律落成范围内的实际像素值。不纠正的话 dump 出来是 0，
+            // 看着像「图标没有大小」。
+            let px = cfg.bar.dock_icon_px();
+            if cfg.bar.dock_icon != px {
+                cfg.bar.dock_icon = px;
                 save(&cfg);
             }
             return cfg;
@@ -946,5 +1037,78 @@ mod tests {
         let on = old.replace("\"bar_hide_label\": false", "\"bar_hide_label\": false, \"diagnostics\": true");
         let cfg: Config = serde_json::from_str(&on).expect("带 diagnostics 的配置应当能读进来");
         assert!(cfg.diagnostics);
+    }
+
+    /// 老配置里没有 dock 键：读成默认「底部」，不能因为少一个键就整份配置作废
+    #[test]
+    fn 老配置没有dock键时落在底部() {
+        let old = r##"{
+            "version": 5,
+            "boxes": [],
+            "bar": {"x": 0, "y": 0, "topmost": false, "scroll": 0, "drag_dx": 0, "desktop": true},
+            "box_bg": "#5A606B",
+            "panel_bg": "#5A606B"
+        }"##;
+        let cfg: Config = serde_json::from_str(old).expect("老配置应当能读进来");
+        assert_eq!(cfg.bar.dock, DockSide::Bottom);
+        // 写成字符串，方便用户手改 / 排查
+        let left = old.replace("\"desktop\": true", "\"desktop\": true, \"dock\": \"left\"");
+        let cfg: Config = serde_json::from_str(&left).expect("dock 应当能读进来");
+        assert_eq!(cfg.bar.dock, DockSide::Left);
+    }
+
+    /// Dock 图标大小：老配置没有这个键 → 默认像素；老百分比换算；手改越界夹回
+    #[test]
+    fn 老配置没有dock图标键时按默认像素() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.bar.dock_icon_px(), DOCK_ICON_DEFAULT);
+        cfg.bar.dock_icon = 999;
+        assert_eq!(cfg.bar.dock_icon_px(), DOCK_ICON_MAX);
+        cfg.bar.dock_icon = 1;
+        assert_eq!(cfg.bar.dock_icon_px(), DOCK_ICON_MIN);
+        cfg.bar.dock_icon = 40;
+        assert_eq!(cfg.bar.dock_icon_px(), 40);
+        // 老配置里的百分比：100% → 26px、200% → 52px、300% → 78px 夹到 64
+        cfg.bar.dock_icon = 100;
+        assert_eq!(cfg.bar.dock_icon_px(), 26);
+        cfg.bar.dock_icon = 200;
+        assert_eq!(cfg.bar.dock_icon_px(), 52);
+        cfg.bar.dock_icon = 300;
+        assert_eq!(cfg.bar.dock_icon_px(), DOCK_ICON_MAX);
+    }
+
+    /// 老配置里残留的 `popup` 键要被无视（悬停弹窗已移除，读不进来也不该报错）
+    #[test]
+    fn 老配置里的弹窗模式键被无视() {
+        let old = r##"{"version": 5, "boxes": [], "bar": {"x": 0, "y": 0}, "popup": "hover"}"##;
+        let cfg: Config = serde_json::from_str(old).expect("带 popup 键的老配置应当能读进来");
+        assert_eq!(cfg.boxes.len(), 0);
+    }
+
+    /// Dock 选边：和任务栏撞了就换一条，三条边都占着才原样返回
+    #[test]
+    fn dock选边避开任务栏() {
+        use crate::geom::Edge;
+        assert_eq!(DockSide::Bottom.edge().free_dock(None), Edge::Bottom);
+        // 底部被任务栏占着 → 换左边（优先顺序：底 → 左 → 右）
+        assert_eq!(
+            DockSide::Bottom.edge().free_dock(Some(Edge::Bottom)),
+            Edge::Left
+        );
+        assert_eq!(
+            DockSide::Left.edge().free_dock(Some(Edge::Left)),
+            Edge::Bottom
+        );
+        // 任务栏在顶部不影响 Dock 的三条边
+        assert_eq!(
+            DockSide::Right.edge().free_dock(Some(Edge::Top)),
+            Edge::Right
+        );
+        // 三条候选边都能从 Edge 反查回来
+        for side in DockSide::ALL {
+            assert_eq!(DockSide::of(side.edge()), Some(side));
+        }
+        // 顶部没有 Dock 选项
+        assert_eq!(DockSide::of(Edge::Top), None);
     }
 }
