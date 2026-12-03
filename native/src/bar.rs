@@ -12,10 +12,13 @@
 //! 整条是**一个**胶囊，嵌在任务栏里。点哪一段就弹出哪个盒子。
 //! 新建收纳盒走右键菜单（长条上不再留「+」）。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetDC, GetPixel, PAINTSTRUCT, ReleaseDC, CLR_INVALID,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
     DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -27,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, GetCursorPos,
-    GetDesktopWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
+    GetCursorPos, GetDesktopWindow,
     GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
     PostMessageW, RegisterClassW,
@@ -41,9 +44,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
     SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_CONTEXTMENU, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WNDCLASSW, HTCLIENT,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::app::app;
 use crate::config::{BoxConfig, Config};
@@ -81,6 +86,119 @@ const HEAL_TICKS: u32 = 6;
 /// 连句柄都不碰：那条消息到达时外壳正忙着重排任务栏，在它里面调任何
 /// 跨进程的东西都可能互等死锁。真正的活在下一秒的 tick 里干。
 static DISPLAY_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// 上一次看到的「显示器几何」签名（只看分辨率 / 位置 / 缩放，**不看工作区**）。
+///
+/// 用它兜住「`WM_DISPLAYCHANGE` 没送到」的情况：远程桌面断开重连时，
+/// 有的驱动组合压根不发那条消息，可分辨率明明换了一轮 —— 而第二轮修复
+/// （v1.0.12 之前）全都挂在「收到了那消息」这个前提上，所以一直是死路。
+/// 工作区不能算进来：任务栏自动隐藏会改工作区，那不该触发重建。
+static MON_SIG: Mutex<String> = Mutex::new(String::new());
+
+/// 显示变化后多久把长条窗口整个重建一次（毫秒）。
+///
+/// 定在 7 秒：前面有 6 秒过渡期（那几秒里不碰任务栏关系），
+/// 等任务栏把布局定下来再重建，免得刚建好又被它重排一次。
+const HEAL_REBUILD_MS: u64 = 7_000;
+/// 重建后多久复查一次（毫秒）
+const HEAL_RECHECK_MS: u64 = 6_000;
+/// 复查仍然看不见时，改顶层贴条后多久再记一次现场（毫秒）
+const HEAL_FLOAT_MS: u64 = 10_000;
+
+/// 显示器几何签名：分辨率 + 位置 + 缩放
+fn monitors_sig() -> String {
+    geom::monitors()
+        .iter()
+        .map(|m| {
+            format!(
+                "{},{},{},{}@{}",
+                m.rect.left, m.rect.top, m.rect.right, m.rect.bottom, m.scale
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// 显示器变了：进入过渡期，并排上「重建长条窗口」这一手。
+///
+/// 为什么是重建窗口：用户已经实测过「退出软件重开」能恢复，重建窗口就是
+/// 同一件事能做到的最小版本 —— 而且它**不依赖任何探测**。之前几版都卡在
+/// 「先判断坏没坏，再决定修不修」，可判断在远程桌面里本来就不可靠
+/// （屏幕像素采不到、`IsWindowVisible` 全程 true），于是修复代码从来没跑过。
+fn begin_display_transition(reason: &str) {
+    let mut s = state().lock().unwrap();
+    s.settling = true;
+    s.heal_ticks = HEAL_TICKS;
+    s.layout_sig.clear();
+    s.reattach_tried = false;
+    s.heal_stage = 1;
+    s.heal_at = unsafe { GetTickCount64() } + HEAL_REBUILD_MS;
+    log::info(&format!(
+        "{reason}：进入过渡期，{} 秒后重建长条窗口",
+        HEAL_REBUILD_MS / 1000
+    ));
+}
+
+/// 显示变化后的「重建阶梯」，每秒走一级，到点才动。
+///
+/// 1 → 销毁重建长条窗口（等同于退出重开）
+/// 2 → 复查：确实还看不见就换成顶层贴条（和面板同一种窗口，面板能显示）
+/// 3 → 记一次现场就收工（再修也是重复劳动，交给看门狗）
+///
+/// 只在**确定**看不见的时候升级；判断不了（采不到屏幕像素）就停在原地，
+/// 绝不因为「可能坏了」把好好的界面拆成贴条。
+fn heal_ladder() {
+    let (stage, at, keep) = {
+        let s = state().lock().unwrap();
+        (s.heal_stage, s.heal_at, s.keep)
+    };
+    if stage == 0 || !keep {
+        return;
+    }
+    if unsafe { GetTickCount64() } < at {
+        return;
+    }
+    let hwnd = {
+        let s = state().lock().unwrap();
+        s.hwnd
+    };
+    let Some(hwnd) = hwnd else {
+        state().lock().unwrap().heal_stage = 0;
+        return;
+    };
+    match stage {
+        1 => {
+            log::info("显示变化自愈：重建长条窗口（等同于退出重开）");
+            rebuild();
+            let mut s = state().lock().unwrap();
+            s.heal_stage = 2;
+            s.heal_at = unsafe { GetTickCount64() } + HEAL_RECHECK_MS;
+        }
+        2 => match painted_but_invisible(hwnd) {
+            Verdict::Bad(why) => {
+                log::info(&format!("显示变化自愈：重建后仍{why}，改顶层贴条"));
+                state().lock().unwrap().force_float = true;
+                rebuild();
+                let mut s = state().lock().unwrap();
+                s.heal_stage = 3;
+                s.heal_at = unsafe { GetTickCount64() } + HEAL_FLOAT_MS;
+            }
+            Verdict::Ok => {
+                log::info("显示变化自愈：重建后长条已可见，结束");
+                state().lock().unwrap().heal_stage = 0;
+            }
+            Verdict::Unknown => {
+                log::info("显示变化自愈：屏幕像素采不到，无法判定，保持现状");
+                state().lock().unwrap().heal_stage = 0;
+            }
+        },
+        3 => {
+            log::info(&format!("显示变化自愈：顶层贴条现场 {}", describe(hwnd)));
+            state().lock().unwrap().heal_stage = 0;
+        }
+        _ => state().lock().unwrap().heal_stage = 0,
+    }
+}
 
 /// 长条离屏幕边缘的最小留白（浮在桌面上时）
 const SCREEN_MARGIN: i32 = 24;
@@ -178,6 +296,29 @@ struct BarState {
     /// Win11 任务栏模式：任务栏自己不可用（被最小化 / 句柄失效）时，
     /// 是不是已经把 owner 摘掉自己撑着了
     pin_detached: bool,
+    /// 任务栏模式下**放弃嵌入**、改成跟 Win11 一样的顶层贴条。
+    ///
+    /// Win10 原本是把长条 `SetParent` 成 `Shell_TrayWnd` 的子窗口。这条路一旦
+    /// 被外壳搞坏（远程桌面里点一下长条就整条不再合成，还照样能点出面板），
+    /// 重建窗口是**没用的**——新窗口下一轮又会被塞回任务栏当子窗口，还是同一
+    /// 个不合成的位置。只能换一条实现路径：摘出来当顶层窗口、自己置顶压在
+    /// 任务栏那条上（和面板同一种窗口，面板能正常显示就证明这条路可行）。
+    force_float: bool,
+    /// 已经试过「重新挂一次任务栏」（`taskbar::reattach`）了吗。
+    ///
+    /// 恢复分两级：先按 v1.0.8 的老办法重挂一次（副作用就是外壳重建子窗口的
+    /// 重定向表面），5 秒后还不行才退回顶层贴条。健康了就清掉，下次还能再修。
+    reattach_tried: bool,
+    /// 显示变化后的「重建阶梯」走到第几级（0 = 没在修）。
+    ///
+    /// 远程桌面断开重连之后，长条会变成「能点、屏幕上看不见」的空壳。
+    /// 用户已经验证过「退出软件重开」能恢复 —— 那就照着做同一件事：
+    /// **把长条窗口整个销毁重建**。这一步不靠任何探测（探针在那种环境下
+    /// 可能采不到屏幕像素），到点就执行；修好了再谈别的。
+    /// 1 = 等重建；2 = 等复查（还不正常就换顶层贴条）；0 = 完事。
+    heal_stage: u32,
+    /// 阶梯下一级什么时候执行（毫秒，`GetTickCount64`）
+    heal_at: u64,
     /// 上一次看门狗是不是判定「被盖住 / 被藏起来」（诊断日志只在状态翻转时记一条）
     was_lost: bool,
     /// 切屏后的「自愈倒计时」（单位：秒）。切屏瞬间任务栏还在重排，
@@ -197,6 +338,13 @@ struct BarState {
     layout_sig: String,
     /// 长条作为拖放目标（把桌面图标拖进某个分段）
     drop_target: Option<IDropTarget>,
+    /// 上一次绘制时，屏幕坐标 + 该处「本该是什么颜色」的采样点。
+    ///
+    /// 用来判断长条到底有没有画到屏幕上：窗口 `IsWindowVisible`、位置、样式
+    /// 全部正常，可屏幕那块地方却是别的画面 —— 远程桌面 / 外壳重排之后会出现
+    /// 这种「能点、什么都不显示」的空壳。比对屏幕像素和这里记下的颜色，
+    /// 是唯一能真正分辨「看不看得见」的办法。
+    probe: Vec<(i32, i32, (u8, u8, u8))>,
 }
 
 static BAR: OnceLock<Mutex<BarState>> = OnceLock::new();
@@ -230,12 +378,17 @@ fn state() -> &'static Mutex<BarState> {
             keep: true,
             raised_for_desktop: false,
             pin_detached: false,
+            force_float: false,
+            reattach_tried: false,
+            heal_stage: 0,
+            heal_at: 0,
             was_lost: false,
             heal_ticks: 0,
             settling: false,
             was_strip_missing: false,
             layout_sig: String::new(),
             drop_target: None,
+            probe: Vec::new(),
         })
     })
 }
@@ -260,6 +413,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_NCCALCSIZE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            // 分层窗口的内容是 `UpdateLayeredWindow` 推上去的，本来不吃 WM_PAINT。
+            // 但父窗口（任务栏）重绘、或者外壳强制重画时会把它 invalidate，
+            // 默认处理什么都不画 —— 长条就从屏幕上消失了（还能点，内容全空）。
+            // 这里先把脏区验掉（不验会无限重进 WM_PAINT），再重推一次内容。
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            repaint(hwnd);
+            LRESULT(0)
+        }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
@@ -343,6 +509,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_APP_REASSERT => {
             reassert(hwnd);
+            // 被系统藏过一次的窗口，分层内容可能已经跟丢了 —— 顺手重推一遍
+            repaint(hwnd);
             LRESULT(0)
         }
         crate::appbar::CALLBACK => {
@@ -631,6 +799,277 @@ fn cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// 分层窗口样式还在不在。
+///
+/// `UpdateLayeredWindow` 的前提就是 `WS_EX_LAYERED`。外壳（任务栏）重排自己的
+/// 子窗口时偶尔会把 EXSTYLE 改回普通窗口：这时窗口照样能点、`IsWindowVisible`
+/// 照样是 true，但**什么都没画**——逐像素通道没了，我们又没有 WM_PAINT 绘制代码，
+/// 屏幕上就是凭空消失。
+fn layered_ok(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize != 0 }
+}
+
+/// 分层样式被改掉了就补回来（每次重画前顺手查一次，代价是一次 GetWindowLongPtr）。
+fn ensure_layered(hwnd: HWND) {
+    if layered_ok(hwnd) {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+    }
+    log::info("长条丢了 WS_EX_LAYERED（窗口还能点、但什么都没画），已补回");
+}
+
+/// 看门狗计数器：每 200ms 加一，满 25 次（5 秒）做一次「画没画出来」的像素采样。
+static TICKS: AtomicU32 = AtomicU32::new(0);
+/// 「重推画面」用的秒计数器（`on_tick` 每秒加一，满 3 次推一次）
+static REPAINT_TICKS: AtomicU32 = AtomicU32::new(0);
+/// 上一次因为「画面没推上去」重建的时刻：15 秒内不重复折腾。
+///
+/// 这个值不能太长：`recover_by_float` 第一次只是换一条渲染路径，真坏了用户
+/// 就是「点了没反应」；以前写 60 秒，等于一分钟内点了都没反应。
+static LAST_ZOMBIE_REBUILD: AtomicU64 = AtomicU64::new(0);
+
+fn zombie_rebuild_due() -> bool {
+    let now = unsafe { GetTickCount64() };
+    now.saturating_sub(LAST_ZOMBIE_REBUILD.load(Ordering::Relaxed)) > 15_000
+}
+
+fn mark_zombie_rebuild() {
+    LAST_ZOMBIE_REBUILD.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+    // 计数也归零：重建后给它完整的 5 秒再复查，别下一 tick 又判一次
+    TICKS.store(0, Ordering::Relaxed);
+}
+
+/// 长条「看着还活着、其实屏幕上什么都没有」的体检，返回病因供日志用。
+///
+/// 用户报过的症状：远程桌面里点一下长条，界面消失；那一片区域还能点出面板，
+/// 但托盘点「显示主界面」没反应 —— 因为窗口没被隐藏、也没最小化，
+/// `IsWindowVisible` 一直是 true，老代码只在它 false 时才重建，永远进不去。
+///
+/// 这里换三个真能区分「看得见」的判据：
+///  · 分层样式丢了 → `UpdateLayeredWindow` 静默失败，窗口成了空壳；
+///  · 被 DWM cloak → `WS_VISIBLE` 正常但不合成；
+///  · 窗口就在鼠标下面（没被别人盖住），可屏幕上的像素既不是底板色也不是图标
+///    —— 那就是画面根本没推上去。
+///
+/// 被别的窗口正常盖住时（Dock 模式没勾置顶、显示桌面把桌面抬上来）一律返回
+/// `None`：那不是故障，抢到前面反而打扰用户。
+/// 「长条到底画没画出来」的结论。
+///
+/// 分三档是有原因的：`Unknown` 必须和 `Ok` / `Bad` 分开。远程桌面里
+/// `GetPixel` 偶尔一个点都采不到，那时候既不能当成「坏了」去重建
+/// （会把好好的界面拆掉重来），也不能当成「好了」继续蒙着。
+enum Verdict {
+    /// 看得见（或者被别的窗口正常盖住 —— 那不是故障）
+    Ok,
+    /// 确定看不见，附带病因
+    Bad(&'static str),
+    /// 判断不了：屏幕像素采样没拿到
+    Unknown,
+}
+
+fn painted_but_invisible(hwnd: HWND) -> Verdict {
+    let (keep, origin, w, h, probe) = {
+        let s = state().lock().unwrap();
+        (s.keep, s.origin, s.win_w, s.win_h, s.probe.clone())
+    };
+    if !keep {
+        return Verdict::Ok;
+    }
+    if unsafe { !IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+        // 隐藏 / 最小化有各自的恢复路径，不算「画不出来」
+        return Verdict::Ok;
+    }
+    if !layered_ok(hwnd) {
+        return Verdict::Bad("丢了分层窗口样式");
+    }
+    if w <= 16 || h <= 16 {
+        return Verdict::Bad("尺寸异常");
+    }
+    if cloaked(hwnd) {
+        return Verdict::Bad("被 DWM 隐身");
+    }
+    let cx = origin.x + w / 2;
+    let cy = origin.y + h / 2;
+    let at = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+    // 中心点不是自己：被别的窗口盖着。
+    //  · 压在头上的是任务栏 → 不是「正常被盖」，那是长条掉到任务栏后面了，
+    //    用户看到的就是整条消失（以前这里一律 return，于是看门狗永远
+    //    不认为有问题，托盘点「显示主界面」也什么都不做）；
+    //  · 别的情况（Dock 模式没勾置顶、显示桌面把桌面抬上来）是正常的，别去抢。
+    if at != hwnd {
+        return if is_taskbar_window(at) {
+            Verdict::Bad("掉到任务栏后面")
+        } else {
+            Verdict::Ok
+        };
+    }
+    // 跟「上一次画出来的颜色」逐点比对：多数点对不上，就说明屏幕上
+    // 那块地方是别的画面。用画布自己的像素当参照，采样点落在图标/文字上也不会误判。
+    let mut checked = 0;
+    let mut bad = 0;
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.0.is_null() {
+            return Verdict::Unknown;
+        }
+        for (rx, ry, want) in &probe {
+            let sx = origin.x + *rx;
+            let sy = origin.y + *ry;
+            // 这个点被别的窗口压着就不算 —— Dock 模式没勾置顶时被盖住是常态
+            if WindowFromPoint(POINT { x: sx, y: sy }) != hwnd {
+                continue;
+            }
+            let v = GetPixel(hdc, sx, sy);
+            if v.0 == CLR_INVALID {
+                continue;
+            }
+            let (r, g, b) = (
+                (v.0 & 0xff) as i32,
+                ((v.0 >> 8) & 0xff) as i32,
+                ((v.0 >> 16) & 0xff) as i32,
+            );
+            checked += 1;
+            if (r - want.0 as i32).abs() > 16
+                || (g - want.1 as i32).abs() > 16
+                || (b - want.2 as i32).abs() > 16
+            {
+                bad += 1;
+            }
+        }
+        ReleaseDC(None, hdc);
+    }
+    if checked < 2 {
+        // 一个像素都没采到（远程会话 / 屏幕 DC 被挡）：老实说不知道。
+        // 这种时候千万别当成「坏了」去反复重建 —— 会把人好好的界面拆了。
+        return Verdict::Unknown;
+    }
+    if bad * 2 > checked {
+        return Verdict::Bad("画面没推上去");
+    }
+    Verdict::Ok
+}
+
+/// 按病因分派恢复动作（便宜的先试，实在不行才换渲染路径）。
+fn recover(why: &str) {
+    match why {
+        // 样式丢了：`ensure_layered` + 重推一次画面就能好，不用动别的
+        "丢了分层窗口样式" => {
+            if let Some(h) = state().lock().unwrap().hwnd {
+                ensure_layered(h);
+                repaint(h);
+            }
+            mark_zombie_rebuild();
+        }
+        // 尺寸还没排过版：重排一次即可
+        "尺寸异常" => {
+            layout_and_paint();
+            mark_zombie_rebuild();
+        }
+        // 其余都是「分层内容没合成上去」。**第一级先照 v1.0.8 的老办法把长条
+        // 重新挂一次任务栏**：那时候每轮重排都无条件 `SetParent`，副作用就是
+        // 外壳会重建子窗口的重定向表面，内容被丢掉时正好靠它恢复。v1.0.9 把这个
+        // 多余的 `SetParent` 省掉了，于是从 v1.0.9 起出现「远程桌面里主界面消失
+        // 就再也回不来」。重挂不行（5 秒后复查还坏）再退回顶层贴条（第二级）。
+        _ => {
+            let (hwnd, tried, float) = {
+                let s = state().lock().unwrap();
+                (s.hwnd, s.reattach_tried, s.force_float)
+            };
+            let Some(h) = hwnd else {
+                recover_by_float(why);
+                return;
+            };
+            if !tried && !float && crate::taskbar::is_child_of_taskbar(h) {
+                state().lock().unwrap().reattach_tried = true;
+                log::info(&format!("长条{why}：重新挂一次任务栏（重建重定向表面）"));
+                crate::taskbar::reattach(h);
+                // 重挂之后坐标系/位置要重算一遍，顺带重推画面
+                layout_and_paint();
+                repaint(h);
+                // 不置 `LAST_ZOMBIE_REBUILD`：5 秒后要能马上复查，坏了立刻进第二级
+                TICKS.store(0, Ordering::Relaxed);
+            } else {
+                recover_by_float(why);
+            }
+        }
+    }
+}
+
+/// 长条现场快照，专门给「看不见」这类故障写日志用。
+///
+/// 用户的机器上没法调试，只能靠这一行把该看的都记下来：窗口样式、真实矩形、
+/// 父窗口类名（是不是 `Shell_TrayWnd`）、可见/最小化/cloaked/置顶。
+fn describe(hwnd: HWND) -> String {
+    let mut rect = RECT::default();
+    let ex = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    };
+    let root = class_of(unsafe { GetAncestor(hwnd, GA_ROOT) });
+    format!(
+        "exstyle=0x{:x} rect=({},{},{},{}) root={:?} visible={} iconic={} cloaked={} topmost={}",
+        ex,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        root,
+        unsafe { IsWindowVisible(hwnd).as_bool() },
+        unsafe { IsIconic(hwnd).as_bool() },
+        cloaked(hwnd),
+        is_topmost(hwnd)
+    )
+}
+
+/// 「窗口活着、也能点，但屏幕上什么都没有」的兜底恢复：**放弃嵌入任务栏**，
+/// 改成顶层贴条，然后重建。
+///
+/// 为什么不直接重建：Win10 下长条是 `Shell_TrayWnd` 的**子窗口**，重建出来的
+/// 新窗口下一轮 `layout_and_paint` 又会被 `SetParent` 塞回去，还是同一个不合成
+/// 的位置 —— 用户看到的就是「重建了也没反应」。摘出来当顶层窗口才是真的换了
+/// 一条渲染路径：面板就是顶层分层窗口，它能正常显示，说明这条路是通的。
+fn recover_by_float(why: &str) {
+    let (hwnd, already) = {
+        let mut s = state().lock().unwrap();
+        let was = s.force_float;
+        s.force_float = true;
+        (s.hwnd, was)
+    };
+    match hwnd {
+        Some(h) => {
+            log::info(&format!(
+                "长条{why}：{}。现场 {}",
+                if already {
+                    "已是顶层贴条仍未恢复"
+                } else {
+                    "放弃嵌入任务栏，改顶层贴条"
+                },
+                describe(h)
+            ));
+        }
+        None => log::info(&format!("长条{why}：窗口已失效，直接重建")),
+    }
+    mark_zombie_rebuild();
+    rebuild();
+}
+
+/// 这个窗口是不是任务栏本身（或者任务栏的子窗口）。
+///
+/// 用于区分「长条被正常的窗口盖住」和「长条掉到任务栏后面去了」——
+/// 后者是故障，得抬回来。
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let Some(tb) = crate::taskbar::taskbar() else {
+        return false;
+    };
+    hwnd == tb || unsafe { GetAncestor(hwnd, GA_ROOT) == tb }
+}
+
 /// 长条上面压的是不是任务栏本身。
 ///
 /// 贴条贴在任务栏那一条里，任务栏盖在它头上等于「看不见」。任务栏是置顶窗口，
@@ -726,6 +1165,29 @@ fn watchdog(hwnd: HWND) {
         state().lock().unwrap().was_lost = false;
     }
 
+    // ③ 体检：窗口「活着、还能点，但屏幕上什么都没有」。
+    //
+    //    远程桌面里点一下长条就消失、之后区域还能点出面板、托盘点「显示主界面」
+    //    也没反应 —— 就是这一种。它既没被隐藏也没被最小化，`IsWindowVisible`
+    //    全程为 true，前面两条救活路径都碰不到它，只能实际采样屏幕像素来判。
+    //    每 5 秒查一次；真坏了就重建，重建后 60 秒内不再折腾（避免和外壳打架）。
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    if TICKS.load(Ordering::Relaxed) % 25 == 0 {
+        match painted_but_invisible(hwnd) {
+            Verdict::Bad(why) if zombie_rebuild_due() => {
+                log::info(&format!("看门狗：长条{why}，开始恢复"));
+                recover(why);
+                return;
+            }
+            Verdict::Bad(_) | Verdict::Unknown => {}
+            Verdict::Ok => {
+                // 画出来了：清掉「重挂试过了」的标记，下次坏了还能再修一次
+                let mut s = state().lock().unwrap();
+                s.reattach_tried = false;
+            }
+        }
+    }
+
     if in_bar {
         // ② 任务栏模式：长条压在任务栏之上，本身就是置顶层。
         //
@@ -742,10 +1204,10 @@ fn watchdog(hwnd: HWND) {
         // Win10 的长条是任务栏的**子窗口**，z-order 由任务栏管、也压不到任务栏之上，
         // 「被任务栏盖住」这条判据只在 Win11 的顶层贴条上成立。
         let win11 = crate::taskbar::is_win11();
-        // Win10 的长条是任务栏的**子窗口**，层级由任务栏排，它本来就不是置顶窗口。
-        // 把「不是置顶」当成「被盖住」会让看门狗每 200ms 空抬一次 —— 既白花 CPU，
-        // 又是每秒五次对着任务栏子窗口改 z-order（外壳 XAML 那边容易受影响）。
-        let lost = if win11 {
+        // 已经改走顶层贴条（`force_float`）时和 Win11 完全同构：不是置顶、
+        // 或者被任务栏/桌面压在头上，都算「看不见」，要抬到置顶带最前面。
+        let float = state().lock().unwrap().force_float;
+        let lost = if win11 || float {
             !is_topmost(hwnd) || covered_by_desktop(hwnd) || covered_by_taskbar(hwnd)
         } else {
             covered_by_desktop(hwnd)
@@ -936,6 +1398,7 @@ fn rebuild() {
         let mut s = state().lock().unwrap();
         let old = s.hwnd.take();
         s.drop_target = None;
+        s.probe.clear();
         s.hover = None;
         s.pressed = false;
         s.drag_moved = false;
@@ -966,11 +1429,30 @@ fn rebuild() {
         return;
     }
     layout_and_paint();
+    // 改走顶层贴条时，新窗口必须立刻进置顶带的最前面，否则它就排在任务栏后面
+    // —— 位置对、能点，但屏幕上看不见，等于白重建。`reassert` 会按模式补上
+    // 置顶和 `SWP_SHOWWINDOW`。
+    let (floating, fresh) = {
+        let s = state().lock().unwrap();
+        (s.force_float, s.hwnd)
+    };
+    if floating {
+        if let Some(h) = fresh {
+            reassert(h);
+        }
+    }
     // 用户点过「隐藏主界面」的，重建后也别自己冒出来
     if !keep {
         hide();
     }
-    log::info("长条窗口已重建并挂回任务栏");
+    log::info(&format!(
+        "长条窗口已重建（{}）",
+        if state().lock().unwrap().force_float {
+            "顶层贴条"
+        } else {
+            "挂回任务栏"
+        }
+    ));
 }
 
 /// 屏幕坐标落在哪个分段上（拖放用）
@@ -1578,8 +2060,14 @@ fn layout_and_paint() {
     // 过渡期（切屏那几秒）**一律不动**这条关系：外壳线程这时正在重排任务栏，
     // `SetParent` / 改 owner 都是跨进程同步调用，一调就可能两边互等 —— 主界面
     // 直接卡死。过渡期只按「现在实际挂在哪儿」摆位，等自愈最后一 tick 再挂回去。
-    if !state().lock().unwrap().settling {
-        if strip.is_some() {
+    let (settling_now, force_float) = {
+        let s = state().lock().unwrap();
+        (s.settling, s.force_float)
+    };
+    if !settling_now {
+        // `force_float`：这条命已经证明「嵌进任务栏 = 画不出来」，改走顶层贴条
+        // （(WS_POPUP + 置顶)，和面板同一种窗口，不受任务栏合成影响）
+        if strip.is_some() && !force_float {
             crate::taskbar::pin(hwnd);
         } else {
             crate::taskbar::unpin(hwnd);
@@ -1653,6 +2141,8 @@ fn layout_and_paint() {
 
 /// 把长条画到分层窗口上
 fn paint(hwnd: HWND, w: i32, h: i32) {
+    // 没有分层样式就画不出去（UpdateLayeredWindow 会静默失败），先补回来
+    ensure_layered(hwnd);
     // 锁的顺序统一成「先 cfg 后 state」，别和别处反着来形成死锁
     let cfg = app().cfg.lock().unwrap().clone();
     let (segs, scroll, hover, icon, text_px, vertical) = {
@@ -1747,6 +2237,22 @@ fn paint(hwnd: HWND, w: i32, h: i32) {
     }
 
     crate::render::push_layered(hwnd, &canvas);
+    // 顺手记下三个采样点「本该是什么颜色」，给 `painted_but_invisible` 当参照。
+    // 拿画布自己的像素做参照，比拿底板色硬比靠谱：采样点正好落在图标或文字上
+    // 也不会误判（我们比的是「我们画的那一笔」和「屏幕上那一笔」）。
+    // 坐标存**相对窗口**的，屏幕坐标在比对时用 `s.origin` 现算 —— 拖动后
+    // 窗口挪了位置，采样点跟着走，不会拿旧位置去比而误判成「没画出来」。
+    let mut probe = Vec::with_capacity(3);
+    for fx in [0.25f32, 0.5, 0.75] {
+        let px = ((w as f32 * fx) as i32).clamp(0, w - 1);
+        let py = (h / 2).clamp(0, h - 1);
+        let i = ((py * w + px) * 4) as usize;
+        if i + 3 < canvas.px.len() {
+            // 画布是 BGRA（和 DIB 同序）
+            probe.push((px, py, (canvas.px[i + 2], canvas.px[i + 1], canvas.px[i])));
+        }
+    }
+    state().lock().unwrap().probe = probe;
 }
 
 /// 画一段的图标（自定义图标优先，没有就画内置收纳盒）
@@ -2235,11 +2741,18 @@ pub fn show() {
     reassert(hwnd);
     repaint(hwnd);
     // 断言完还是看不见，就别再自欺欺人了：过渡态里外壳可能把这个窗口弄成
-    // 「活着、但 DWM 永远不合成」的僵尸，重建一个最省事。
+    // 「活着、但 DWM 永远不合成」的僵尸，光重建没用（下一轮又会被塞回任务栏
+    // 当子窗口），得换渲染路径。`recover` 会按病因分派，最坏情况是改顶层贴条。
     // 这一步保证托盘里的「显示主界面」**永远**有用，不会点了没反应。
     if unsafe { !IsWindowVisible(hwnd).as_bool() } {
         log::info("托盘显示后长条仍不可见，重建窗口");
+        mark_zombie_rebuild();
         rebuild();
+    } else if let Verdict::Bad(why) = painted_but_invisible(hwnd) {
+        // 窗口本身「可见」，只是画面没推上去（远程桌面 / 外壳重排之后常见）。
+        // 光看重不看得见永远进不来这个分支，于是点「显示主界面」像没反应。
+        log::info(&format!("托盘显示后长条{why}，开始恢复"));
+        recover(why);
     }
 }
 
@@ -2266,6 +2779,9 @@ pub fn settling() -> bool {
 /// 等任务栏稳下来再一次性挂回去（见 `on_tick` / `finish_heal`）。
 pub fn on_display_change() {
     DISPLAY_DIRTY.store(true, Ordering::Relaxed);
+    // 换了分辨率 / 缩放 / 插拔显示器：任务栏那边也重排过了，值得再试一次
+    // 「正常嵌进任务栏」。失败的话看门狗 5 秒内会重新判定并退回顶层贴条。
+    state().lock().unwrap().force_float = false;
 }
 
 /// 托盘菜单「隐藏主界面」：收起长条，并告诉看门狗别再把它拽回来。
@@ -2301,14 +2817,24 @@ pub fn on_tick() {
         rebuild_with_backoff();
         return;
     }
-    // 切屏：进入过渡期。头几秒只摆位置、重画，不动任务栏的父子关系
-    // （见 on_display_change），等任务栏稳定了再一次性挂回去。
+    // 「显示器变了」有两个来源：
+    //   ① 宿主窗口收到的 `WM_DISPLAYCHANGE`；
+    //   ② 自己比对显示器布局（兜底）。
+    // 第 ② 条是必需的：远程桌面断开重连时，有的系统/驱动组合根本不发那条消息，
+    // 可分辨率、DPI 明明换了一轮。用户遇到的就是这种「什么都没收到，界面没了」。
+    let mon_sig = monitors_sig();
+    let mon_changed = match MON_SIG.lock() {
+        Ok(mut g) => {
+            let c = !g.is_empty() && *g != mon_sig;
+            *g = mon_sig;
+            c
+        }
+        Err(_) => false,
+    };
     if DISPLAY_DIRTY.swap(false, Ordering::Relaxed) {
-        let mut s = state().lock().unwrap();
-        s.settling = true;
-        s.heal_ticks = HEAL_TICKS;
-        s.layout_sig.clear();
-        log::info("显示器布局变化：进入过渡期，先按过渡态摆位（暂不动任务栏关系）");
+        begin_display_transition("收到 WM_DISPLAYCHANGE");
+    } else if mon_changed {
+        begin_display_transition("比对显示器布局发现变化");
     }
     // 自愈倒计时：这几秒里不管签名变没变都强制重排，
     // 覆盖任务栏从过渡态稳定下来的整个过程
@@ -2382,6 +2908,28 @@ pub fn on_tick() {
             None => {}
         }
     }
+
+    // 兜底保险：Win10 下长条是任务栏的**子窗口**（`SetParent` 进 `Shell_TrayWnd`），
+    // 外壳重排自己那一条时可能把我们的分层内容整块丢掉 —— 窗口还在、还能点，
+    // 可屏幕上什么都没有（用户报的「点一下主界面就消失」）。每 3 秒重推一次画面，
+    // 代价只是一次几百 KB 的内存拷贝，比让用户关掉重开划算得多。
+    let (hwnd, keep, settling) = {
+        let s = state().lock().unwrap();
+        (s.hwnd, s.keep, s.settling)
+    };
+    if keep && !settling {
+        if let Some(h) = hwnd {
+            if crate::taskbar::is_child_of_taskbar(h) {
+                REPAINT_TICKS.fetch_add(1, Ordering::Relaxed);
+                if REPAINT_TICKS.load(Ordering::Relaxed) % 3 == 0 {
+                    repaint(h);
+                }
+            }
+        }
+    }
+
+    // 显示变化后的重建阶梯：到点就该动手，不靠探针（见 `heal_ladder`）。
+    heal_ladder();
 }
 
 /// 过渡期结束：把父子关系挂回去，并确认长条真的回到屏幕上了。
@@ -2406,6 +2954,14 @@ fn finish_heal(hwnd: HWND) {
     // 这一次的重排会真正重新 pin / unpin
     layout_and_paint();
     reassert(hwnd);
+    // **真的重挂一次**。v1.0.8 是每轮重排都无条件 `SetParent`，v1.0.9 之后
+    // 「已经挂好就别再动」把这一步省掉了 —— 而它正是切屏 / 远程桌面里救回
+    // 分层内容的那个副作用（外壳会重建子窗口的重定向表面）。过渡期已经过去，
+    // 任务栏稳了，这时候重挂一次不会再和外壳互等。
+    if crate::taskbar::is_child_of_taskbar(hwnd) {
+        crate::taskbar::reattach(hwnd);
+        layout_and_paint();
+    }
     if !on_screen(hwnd) {
         // 还看不见 / 位置落在所有屏幕之外：这个窗口多半已经被外壳弄成了
         // 「活着但永远不合成」的僵尸，重建一个最省事

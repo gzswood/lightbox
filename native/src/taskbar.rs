@@ -404,6 +404,31 @@ pub fn pin(hwnd: HWND) -> bool {
     }
 }
 
+/// 强制把长条**重新挂一次**（Win10：`SetParent(None)` 再 `SetParent(任务栏)`）。
+///
+/// 这是 v1.0.8 的行为：那时候每轮重排都无条件 `SetParent`，看着很浪费，但它
+/// 有个救命副作用 —— 重新挂一次会让外壳**重建子窗口的重定向表面**，长条的分层
+/// 内容被丢掉之后正是靠这一下重新合成上来的。v1.0.9 为了避开切屏时跨进程互等，
+/// 改成「已经挂好就别再动」，副作用没了，于是从 v1.0.9 起出现了「远程桌面里
+/// 点一下主界面就消失、再也回不来」。
+///
+/// 所以这里把它留成一个**显式**动作：只在判定「画不出来」时修一次，平时不碰。
+pub fn reattach(hwnd: HWND) -> bool {
+    let Some(tb) = taskbar() else {
+        return false;
+    };
+    unsafe {
+        if is_win11() {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tb.0 as isize);
+            is_owned_by(hwnd, tb)
+        } else {
+            let _ = SetParent(hwnd, None);
+            let _ = SetParent(hwnd, Some(tb));
+            GetAncestor(hwnd, GA_PARENT) == tb
+        }
+    }
+}
+
 /// 窗口的 owner 是不是这个窗口
 fn is_owned_by(hwnd: HWND, owner: HWND) -> bool {
     unsafe { GetWindow(hwnd, GW_OWNER).map(|h| h == owner).unwrap_or(false) }

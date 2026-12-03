@@ -53,6 +53,19 @@ const INSTANCE_MUTEX: &str = "Local\\LightBox.SingleInstance.v1";
 /// 早期原生试验版用的是没有后缀的名字，一并占住，避免新旧原生实例并存。
 const INSTANCE_MUTEX_LEGACY: &str = "Local\\LightBox.SingleInstance";
 
+/// 本次构建的排障标记，启动时写进日志。
+///
+/// 版本号没升的「测试版」光看 `--version` 分不出来，用户说「问题依旧」时
+/// 第一件事就是确认日志里是不是这一版（不是这一版的话，先换 exe 再谈别的）。
+const BUILD_TAG: &str = "";
+
+/// 这一版是否**强制**打开诊断日志（正常版本是设置页里那个开关说了算）。
+///
+/// 远程桌面那轮排障期间它是 true，日志直接写到 exe 同目录的 `lightbox.log`
+/// （2 MB 自动轮转）。问题定稿后关掉，免得在日常使用中白白往硬盘写日志；
+/// 需要时在设置页勾上「诊断」即可，或用 `--log` / `--debug` 启动临时打开。
+const FORCE_DIAG: bool = false;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -117,7 +130,7 @@ fn main() {
     // 真正的加载（可能触发迁移）在单实例判断之后。
     log::init(
         &config::root_dir().join("lightbox.log"),
-        config::load_raw().diagnostics,
+        config::load_raw().diagnostics || FORCE_DIAG,
     );
 
     // 单实例：拿不到命名互斥体说明已经有一个在跑
@@ -132,9 +145,14 @@ fn main() {
     config::snapshot();
     let cfg = config::load();
     // 迁移不该改这一项，保险起见再同步一次（同值直接返回）
-    log::set_enabled(cfg.diagnostics);
+    // `--log`：本次运行强制开诊断日志（不用先去设置页勾选）。
+    // 远程机器上「主界面消失」这种问题必须靠日志定位，而设置页点起来又麻烦。
+    let force_log = args.iter().any(|a| a == "--log" || a == "--debug");
+    log::set_enabled(cfg.diagnostics || force_log || FORCE_DIAG);
     log::info(&format!(
-        "配置载入完成：{} 个收纳盒，长条降级位置 ({},{})",
+        "LightBox {} [{}] 配置载入完成：{} 个收纳盒，长条降级位置 ({},{})",
+        env!("CARGO_PKG_VERSION"),
+        BUILD_TAG,
         cfg.boxes.len(),
         cfg.bar.x,
         cfg.bar.y
