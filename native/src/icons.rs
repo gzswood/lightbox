@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     FF_DONTCARE, FW_NORMAL, HBITMAP, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, DrawIconEx, GetIconInfo, ICONINFO, LoadImageW, DI_NORMAL, HICON,
     IMAGE_ICON, LR_LOADFROMFILE,
@@ -128,20 +130,52 @@ fn extract(path: &Path, size: i32) -> Option<IconBmp> {
     extract_from_shell(path, size)
 }
 
-/// 从快捷方式指向的程序里按尺寸抽图标
+/// 从快捷方式指向的程序里抽图标
 fn extract_from_target(path: &Path, size: i32) -> Option<IconBmp> {
     let sc = crate::shortcut::resolve_lnk(path)?;
     let target = std::path::PathBuf::from(&sc.target);
     if !target.is_file() {
         return None;
     }
+    let wtarget = wide(&target.to_string_lossy());
+
+    // ① 直读 exe 里的图标资源。
+    //
+    // 这里以前用的是 `LoadImageW(LR_LOADFROMFILE)`，可那个 API 只认 `.ico` /
+    // `.bmp` 这类**独立图片文件**，对 exe 永远返回 NULL（实测 notepad、explorer
+    // 一样），所以这段其实一直是死代码 —— 所有图标最终都靠下面的 shell 兜底，
+    // 拿到的是 32×32 再放大。
+    //
+    // `ExtractIconEx` 才是读 exe 内嵌图标的正确入口。它还有个额外好处：**不经过
+    // shell 的图标缓存**。缓存项坏掉时（资源管理器和快捷方式都显示成「未知文件」
+    // 白纸），直接读资源照样能取到文件里真实的那枚图标。
     unsafe {
-        let wpath = wide(&target.to_string_lossy());
-        // hInstance 传 None：路径指到文件上，走 LR_LOADFROMFILE 从文件里读图标资源。
-        // 现代 exe 里一般有 256×256 的图标，缩到 64 依然很清楚。
+        let mut large = HICON::default();
+        let mut small = HICON::default();
+        let n = ExtractIconExW(
+            windows::core::PCWSTR(wtarget.as_ptr()),
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            1,
+        );
+        if !small.is_invalid() {
+            let _ = DestroyIcon(small);
+        }
+        if n > 0 && !large.is_invalid() {
+            let out = render_icon(large, size);
+            let _ = DestroyIcon(large);
+            if out.is_some() {
+                return out;
+            }
+        }
+    }
+
+    // ② 资源不是标准图标时再试一次按文件加载（.ico / .bmp 之类）。
+    unsafe {
         let hicon = LoadImageW(
             None,
-            windows::core::PCWSTR(wpath.as_ptr()),
+            windows::core::PCWSTR(wtarget.as_ptr()),
             IMAGE_ICON,
             size,
             size,

@@ -2397,7 +2397,8 @@ fn paint_about(
         1,
     );
 
-    g.font(r(12.0), false);
+    // 名称 + 版本号这一行 14px，比下面那句简介大一档（简介仍是 12px）
+    g.font(r(14.0), false);
     let name = "LightBox";
     let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
     let name_w = g.text_w(name);
@@ -2423,7 +2424,8 @@ fn paint_about(
         col.muted,
         Align::Left,
     );
-    // 一句简介：同一档字，下一行，同样居中
+    // 一句简介：下一行，同样居中；字号回到 12px（不能沿用上面那行的 14px）
+    g.font(r(12.0), false);
     g.text(
         card.left,
         r(DABOUT_TAGLINE_Y),
@@ -2809,15 +2811,19 @@ fn draw_option_card(
 
     // —— 卡片底 + 边框 ——
     // 禁用时底色几乎和页面融在一起、边框再淡一档，一眼看出这块动不了。
+    // 悬停只把底色压深一档，边框始终保持常态色 —— 边框变色（尤其变强调色）
+    // 会让整张卡片像被选中，和右边那颗单选点抢注意力。
     let bgc = if enabled {
-        col.sunken
+        if hot {
+            theme::mix(col.sunken, col.fg, 0.06)
+        } else {
+            col.sunken
+        }
     } else {
         theme::mix(col.bg, col.fg, 0.03)
     };
     let border = if !enabled {
         theme::mix(col.bg, col.fg, 0.10)
-    } else if hot {
-        theme::mix(col.accent, col.fg, 0.45)
     } else {
         col.line
     };
@@ -2831,12 +2837,10 @@ fn draw_option_card(
     let th = r(20.0);
     let ty = y + (h - th) / 2;
     let tw = (w - pad * 2 - d - r(6.0)).max(r(20.0));
-    let tc = if !enabled {
-        theme::muted_on(col.bg)
-    } else if hot {
-        col.accent
-    } else {
+    let tc = if enabled {
         col.fg
+    } else {
+        theme::muted_on(col.bg)
     };
     g.font(r(12.0), false);
     g.text(x + pad, ty, tw, th, title, tc, Align::Left);
@@ -2861,11 +2865,7 @@ fn draw_option_card(
             g.line_aa(b.0, b.1, e.0, e.1, theme::SNOW, t);
         } else {
             g.fill_round_aa(cx, cy, d, d, brad, theme::mix(col.bg, col.fg, 0.05));
-            let bd = if hot {
-                theme::mix(col.accent, col.fg, 0.40)
-            } else {
-                theme::mix(col.bg, col.fg, 0.34)
-            };
+            let bd = theme::mix(col.bg, col.fg, 0.34);
             g.stroke_round_aa(cx, cy, d, d, brad, bd, r(2.0).max(1));
         }
         return;
@@ -2877,8 +2877,6 @@ fn draw_option_card(
         col.accent
     } else if !enabled {
         theme::mix(col.bg, col.fg, 0.18)
-    } else if hot {
-        theme::mix(col.accent, col.fg, 0.40)
     } else {
         theme::mix(col.bg, col.fg, 0.40)
     };
