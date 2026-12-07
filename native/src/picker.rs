@@ -12,20 +12,23 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetPixel, InvalidateRect, ReleaseDC, SelectObject, UpdateWindow, BITMAPINFO,
-    BITMAPINFOHEADER, CLR_INVALID, DIB_RGB_COLORS, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+    DeleteObject, EndPaint, GetDC, GetPixel, HDC, HBITMAP, InvalidateRect, ReleaseDC, ScreenToClient,
+    SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CLR_INVALID,
+    DIB_RGB_COLORS, HGDIOBJ, PAINTSTRUCT, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE,
+    VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetWindowRect, KillTimer, LoadCursorW, RegisterClassW, SetCursor, SetTimer,
-    SetWindowsHookExW, SetWindowPos, ShowWindow, UnhookWindowsHookEx, WM_CHAR, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, HHOOK, HC_ACTION, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, WH_MOUSE_LL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
+    KillTimer, LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS,
+    IDC_HAND, IDC_IBEAM, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 use crate::app::app;
@@ -36,16 +39,20 @@ use crate::log;
 
 const CLASS_NAME: &str = "LightBoxPicker";
 const MAG_CLASS: &str = "LightBoxMagnifier";
+const SHIELD_CLASS: &str = "LightBoxPickShield";
 /// 光标闪烁的计时器编号
 const CARET_TIMER: usize = 1;
 /// 放大镜跟随鼠标的计时器编号
 const MAG_TIMER: usize = 2;
 
-/// 常用色（10 列 × 2 行）
-const PRESETS: [&str; 20] = [
+/// 常用色（10 列 × 1 行：白 → 黑 的中性灰阶）
+///
+/// 早先是 2 行 20 个，第二行是蓝 / 绿 / 橙 / 红这些彩色。实际上给收纳盒和
+/// 面板挑底色时几乎只用得到中性色，彩色那行基本没人点，还把窗口撑高了一行 ——
+/// 直接去掉（要彩色在下面的色相条上随便调）。
+const PRESETS: [&str; 10] = [
     "#FFFFFF", "#F5F6F8", "#E7E9ED", "#CFD3DA", "#9AA0AA", "#5A606B", "#2B2F36", "#1B1B1F",
-    "#0E1116", "#000000", "#E8F0FE", "#BFD6FF", "#2F6FEB", "#0B3D91", "#DFF3E6", "#3FA96A",
-    "#FFF4E0", "#F0A22E", "#FDE8E8", "#E05252",
+    "#0E1116", "#000000",
 ];
 
 // —— 布局（设计单位 = 96 DPI）——
@@ -74,6 +81,8 @@ const MAG_ZOOM: i32 = 8;
 enum Drag {
     Sv,
     Hue,
+    /// 在 hex 框里按住左键拖选
+    Hex,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,12 +97,45 @@ enum Hit {
     Hex,
 }
 
+/// 吸管的「取色遮罩」：一张全屏快照 + 盖住整个桌面的窗口
+///
+/// 以前吸管靠全局鼠标钩子收点击，钩子只「看得到」点击、**拦不住**它 ——
+/// 点在别的软件按钮上，按钮照样被按下去，界面一变，吸到的就不是用户看到的颜色；
+/// Esc 也收不到，因为放大镜是「不激活」窗口，永远没有键盘焦点。
+///
+/// 现在换成最笨但最可靠的做法：激活吸管时先截一张全屏快照，再铺一块盖住整个
+/// 虚拟桌面的普通窗口，把快照原样画上去（看着和原屏幕一模一样）。之后所有点击、
+/// 按键都落在我们自己的窗口上，别的软件碰都碰不到；取色从快照里读，
+/// 和用户眼睛看到的像素严格一致。
+struct Snap {
+    /// 遮罩窗口（全屏、置顶）
+    hwnd: HWND,
+    /// 快照位图：既画在遮罩上，也是取色源
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    /// 快照左上角在屏幕坐标里的位置（虚拟屏原点）
+    x: i32,
+    y: i32,
+}
+
+impl Snap {
+    /// 释放 GDI 资源（窗口由调用方先 DestroyWindow）
+    fn release(&self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 struct Picker {
     hwnd: Option<HWND>,
     /// 放大镜窗口
     mag: Option<HWND>,
-    /// 吸管期间的全局鼠标钩子
-    hook: Option<HHOOK>,
+    /// 取色遮罩（吸管期间才有）
+    snap: Option<Snap>,
     owner: Option<HWND>,
     target: ColorTarget,
     color: (u8, u8, u8),
@@ -104,6 +146,10 @@ struct Picker {
     hex: String,
     /// 光标位置：数字部分的下标（0 = 在第一位前面）
     caret: usize,
+    /// hex 框里的选区：(起点, 终点)，都是数字部分的下标，**没有排序** ——
+    /// 拖选时起点是按下那一刻的位置，终点跟着鼠标走，画的时候再排。
+    /// `None` = 没选区。
+    sel: Option<(usize, usize)>,
     /// 用户动过输入框没有。没动过时第一次输入 = 整串替换掉
     typed: bool,
     /// 光标闪烁的计时器
@@ -126,7 +172,7 @@ fn state() -> &'static Mutex<Picker> {
         Mutex::new(Picker {
             hwnd: None,
             mag: None,
-            hook: None,
+            snap: None,
             owner: None,
             target: ColorTarget::Box,
             color: (0x5A, 0x60, 0x6B),
@@ -134,6 +180,7 @@ fn state() -> &'static Mutex<Picker> {
             hover: None,
             hex: String::new(),
             caret: 0,
+            sel: None,
             typed: false,
             blink: true,
             picking: false,
@@ -167,6 +214,7 @@ pub fn open(target: ColorTarget, hex: &str, owner: HWND) {
         s.color = rgb;
         s.hex = hex.to_uppercase();
         s.caret = digits_len(&s.hex);
+        s.sel = None;
         s.typed = false;
         s.drag = None;
         s.hover = None;
@@ -193,11 +241,11 @@ pub fn open(target: ColorTarget, hex: &str, owner: HWND) {
 
 /// 关掉调色板
 pub fn close() {
-    let (hwnd, mag, hook) = {
+    let (hwnd, mag, snap) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
         let m = s.mag.take();
-        let k = s.hook.take();
+        let k = s.snap.take();
         s.owner = None;
         s.drag = None;
         s.hover = None;
@@ -205,8 +253,9 @@ pub fn close() {
         (h, m, k)
     };
     unsafe {
-        if let Some(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
+        if let Some(sn) = snap {
+            let _ = DestroyWindow(sn.hwnd);
+            sn.release();
         }
         if let Some(h) = hwnd {
             let _ = KillTimer(Some(h), CARET_TIMER);
@@ -232,10 +281,39 @@ fn digits_len(hex: &str) -> usize {
     digits(hex).chars().count()
 }
 
+/// 当前编辑区间（数字部分下标）：有选区就用选区，没有就是光标处一个空区间
+fn edit_range(s: &Picker) -> (usize, usize) {
+    let n = digits_len(&s.hex);
+    match s.sel {
+        Some((a, b)) => {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            (lo.min(n), hi.min(n))
+        }
+        None => {
+            let c = s.caret.min(n);
+            (c, c)
+        }
+    }
+}
+
+/// 选区排好序的区间；起止相同（= 空的）当作没有选区
+fn sel_norm(s: &Picker) -> Option<(usize, usize)> {
+    let (a, b) = s.sel?;
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let n = digits_len(&s.hex);
+    let (lo, hi) = (lo.min(n), hi.min(n));
+    if lo == hi {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
 /// 把输入框恢复到「跟着当前颜色走」的状态（外部改了颜色之后调用）
 fn reset_edit() {
     let mut s = state().lock().unwrap();
     s.caret = digits_len(&s.hex);
+    s.sel = None;
     s.typed = false;
 }
 
@@ -258,15 +336,17 @@ fn layout(scale: f32) -> (i32, Vec<(Hit, RECT)>) {
         },
     ));
 
-    // 常用色：10 列 2 行
+    // 常用色：10 列，行数按色卡数量算
     let chip = r(DCHIP);
     let gap = r(DGAP);
-    let grid_w = 10 * chip + 9 * gap;
+    let cols = 10usize;
+    let rows = PRESETS.len().div_ceil(cols);
+    let grid_w = cols as i32 * chip + (cols as i32 - 1) * gap;
     let gx = pad + (w - pad * 2 - grid_w) / 2;
     let gy = r(DTITLE) + r(4.0);
     for i in 0..PRESETS.len() {
-        let cx = gx + (i % 10) as i32 * (chip + gap);
-        let cy = gy + (i / 10) as i32 * (chip + gap);
+        let cx = gx + (i % cols) as i32 * (chip + gap);
+        let cy = gy + (i / cols) as i32 * (chip + gap);
         hits.push((
             Hit::Preset(i),
             RECT {
@@ -278,7 +358,7 @@ fn layout(scale: f32) -> (i32, Vec<(Hit, RECT)>) {
         ));
     }
 
-    let sv_y = gy + chip * 2 + gap + r(8.0);
+    let sv_y = gy + chip * rows as i32 + gap + r(8.0);
     hits.push((
         Hit::Sv,
         RECT {
@@ -354,6 +434,11 @@ fn ctrl_down() -> bool {
     unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
 }
 
+/// Shift 键按着吗（配合方向键 / Home / End 扩选）
+fn shift_down() -> bool {
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
 // —— 窗口 ——
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -394,46 +479,50 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return LRESULT(0);
             }
             if vk == 0x25 {
-                move_caret(-1);
+                move_caret(-1, shift_down());
                 return LRESULT(0);
             }
             if vk == 0x27 {
-                move_caret(1);
+                move_caret(1, shift_down());
                 return LRESULT(0);
             }
             if vk == 0x24 {
-                set_caret(0);
+                caret_edge(false);
                 return LRESULT(0);
             }
             if vk == 0x23 {
-                let n = state().lock().unwrap().hex.chars().count();
-                set_caret(n as i32 - 1);
+                caret_edge(true);
                 return LRESULT(0);
             }
-            // Ctrl+A：全选 = 清空，等着重新输入
-            if vk == 0x41 && ctrl_down() {
-                {
-                    let mut s = state().lock().unwrap();
-                    s.hex = "#".to_string();
-                    s.caret = 0;
-                    s.typed = false;
+            // 剪贴板 / 全选：和普通输入框一套快捷键
+            if ctrl_down() {
+                match vk {
+                    0x41 => select_all(),  // Ctrl+A
+                    0x43 => copy_sel(),    // Ctrl+C
+                    0x56 => paste_sel(),   // Ctrl+V
+                    0x58 => cut_sel(),     // Ctrl+X
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
                 }
-                repaint_self();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETCURSOR => {
-            let scale = display_scale();
-            let h = hit_at(x_of(lp), y_of(lp), scale);
+            // WM_SETCURSOR 的 lParam 是命中测试码、不是鼠标坐标，
+            // 要判断「悬停在哪块」得自己取一次光标位置再换算成客户区坐标。
+            let mut pt = POINT::default();
+            let hit = unsafe {
+                (GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool())
+                    .then(|| hit_at(pt.x, pt.y, display_scale()))
+                    .flatten()
+            };
+            let cur = match hit {
+                Some(Hit::Hex) => IDC_IBEAM,
+                Some(_) => IDC_HAND,
+                None => IDC_ARROW,
+            };
             unsafe {
-                let _ = SetCursor(
-                    LoadCursorW(
-                        None,
-                        if h.is_some() { IDC_HAND } else { IDC_ARROW },
-                    )
-                    .ok(),
-                );
+                let _ = SetCursor(LoadCursorW(None, cur).ok());
             }
             LRESULT(1)
         }
@@ -531,6 +620,19 @@ fn paint(hwnd: HWND) {
     let caret = s.caret;
     let blink = s.blink;
     let hover = s.hover;
+    // 选区：排好序、夹在数字长度内；起止相同就是没选
+    let sel = {
+        let n = digits(&s.hex).chars().count();
+        s.sel.and_then(|(a, b)| {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let (lo, hi) = (lo.min(n), hi.min(n));
+            if lo == hi {
+                None
+            } else {
+                Some((lo, hi))
+            }
+        })
+    };
     drop(s);
 
     unsafe {
@@ -667,12 +769,33 @@ fn paint(hwnd: HWND) {
         g.stroke_round_aa(hex_x, hex_y, hex_w, r(DHEX), r(6.0), theme::mix(bg, (0, 0, 0), 0.18), 1);
         g.font(r(13.0), false);
         let text_x = hex_x + r(8.0);
+        // 选区底色：先铺一层浅蓝再写字，文字仍是深色压在上面 ——
+        // 只画一笔 g.text 的写法下，这样最省事，观感也和系统输入框一致。
+        let chars: Vec<char> = digits(&hex).chars().collect();
+        if let Some((lo, hi)) = sel {
+            let pre = |n: usize| -> String {
+                std::iter::once('#')
+                    .chain(chars.iter().copied().take(n))
+                    .collect()
+            };
+            let x0 = text_x + g.text_w_exact(&pre(lo));
+            let x1 = text_x + g.text_w_exact(&pre(hi));
+            if x1 > x0 {
+                g.fill_rect(
+                    x0,
+                    hex_y + r(4.0),
+                    x1 - x0,
+                    r(DHEX) - r(8.0),
+                    theme::mix(sunken, accent, 0.30),
+                );
+            }
+        }
         g.text(text_x, hex_y, hex_w - r(16.0), r(DHEX), &hex, fg, Align::Left);
-        // 光标：画在第几位前面。
+        // 光标：画在第几位前面；有选区时不画（选中块已经把位置讲清楚了）。
         // 用 text_w_exact 而不是 text_w：后者量的比实际绘制宽，光标会离文字空半格。
-        if blink {
+        if blink && sel.is_none() {
             let prefix: String = std::iter::once('#')
-                .chain(digits(&hex).chars().take(caret))
+                .chain(chars.iter().copied().take(caret))
                 .collect();
             let cx = text_x + g.text_w_exact(&prefix);
             g.fill_rect(cx, hex_y + r(5.0), 2, r(DHEX) - r(10.0), fg);
@@ -1008,9 +1131,20 @@ fn on_down(hwnd: HWND, x: i32, y: i32) {
             close();
         }
         Hit::Hex => {
-            // 点一下输入框：按点击位置放光标
-            let caret = caret_at(x, scale);
-            set_caret(caret);
+            // 点一下输入框：按点击位置放光标，并把这里当拖选的起点
+            let caret = caret_at(x, scale) as usize;
+            {
+                let mut s = state().lock().unwrap();
+                s.caret = caret;
+                s.sel = Some((caret, caret));
+                s.typed = true;
+                s.drag = Some(Drag::Hex);
+            }
+            // 抓住鼠标：拖到窗口外面也继续扩选
+            unsafe {
+                SetCapture(hwnd);
+            }
+            repaint_self();
         }
     }
     let _ = hwnd;
@@ -1024,11 +1158,17 @@ fn on_down(hwnd: HWND, x: i32, y: i32) {
 fn on_up(hwnd: HWND, x: i32, y: i32) {
     let scale = display_scale();
     let hit = hit_at(x, y, scale);
-    let armed = {
+    let (armed, was_hex_drag) = {
         let mut s = state().lock().unwrap();
+        let was = s.drag == Some(Drag::Hex);
         s.drag = None;
-        std::mem::replace(&mut s.armed, false)
+        (std::mem::replace(&mut s.armed, false), was)
     };
+    if was_hex_drag {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     if armed && hit == Some(Hit::Pipette) {
         begin_pick();
     }
@@ -1084,6 +1224,21 @@ fn on_move(hwnd: HWND, x: i32, y: i32) {
     match drag {
         Some(Drag::Sv) => apply_sv(x, y, scale),
         Some(Drag::Hue) => apply_hue(x, scale),
+        Some(Drag::Hex) => {
+            // 拖选：起点不动，终点跟着鼠标（按真实进位宽度算，见 caret_at）
+            let caret = caret_at(x, scale) as usize;
+            let changed = {
+                let mut s = state().lock().unwrap();
+                let anchor = s.sel.map(|(a, _)| a).unwrap_or(caret);
+                let changed = s.caret != caret || s.sel != Some((anchor, caret));
+                s.caret = caret;
+                s.sel = Some((anchor, caret));
+                changed
+            };
+            if changed {
+                repaint_self();
+            }
+        }
         None => {
             let hit = hit_at(x, y, scale);
             let changed = {
@@ -1174,26 +1329,28 @@ fn on_char(code: u32) {
     let (text, complete) = {
         let mut s = state().lock().unwrap();
         let mut d: Vec<char> = digits(&s.hex).chars().collect();
+        let (mut lo, mut hi) = edit_range(&s);
         if !s.typed {
             // 第一次输入 = 整串替换掉
-            d.clear();
+            lo = 0;
+            hi = d.len();
             s.typed = true;
-            s.caret = 0;
         }
-        let mut caret = s.caret.min(d.len());
-        if d.len() < 6 {
-            d.insert(caret, ch);
-        } else if caret < 6 {
-            d[caret] = ch;
-        } else {
-            // 满了且光标在末尾：覆盖最后一位
-            d[5] = ch;
-            caret = 5;
+        // 已经 6 位、又没选中任何东西：覆盖掉一位（再插就 7 位了）。
+        // 光标在最前面时覆盖第一位，否则覆盖光标前面那位。
+        if d.len() >= 6 && lo == hi {
+            if lo > 0 {
+                lo -= 1;
+            } else {
+                hi = 1;
+            }
         }
-        caret = (caret + 1).min(d.len());
+        d.splice(lo..hi, std::iter::once(ch));
+        let caret = (lo + 1).min(d.len());
         let text: String = d.iter().collect();
         s.hex = format!("#{text}");
         s.caret = caret;
+        s.sel = None;
         (text, d.len() == 6)
     };
     if complete {
@@ -1205,22 +1362,25 @@ fn on_char(code: u32) {
     repaint_self();
 }
 
-/// 退格：删掉光标前面那一位
+/// 退格：有选区就删选区，否则删掉光标前面那一位
 fn on_backspace() {
     let (text, complete) = {
         let mut s = state().lock().unwrap();
         let mut d: Vec<char> = digits(&s.hex).chars().collect();
-        if !s.typed {
-            // 还没动过：第一次退格 = 进入编辑模式并删掉最后一位
-            s.typed = true;
+        // 还没动过：第一次退格 = 进入编辑模式并删掉最后一位
+        s.typed = true;
+        let (mut lo, hi) = edit_range(&s);
+        if lo == hi && lo > 0 {
+            lo -= 1;
         }
-        let caret = s.caret.min(d.len());
-        if caret > 0 {
-            d.remove(caret - 1);
-            s.caret = caret - 1;
+        if hi > lo {
+            d.drain(lo..hi);
         }
+        let caret = lo.min(d.len());
         let text: String = d.iter().collect();
         s.hex = format!("#{text}");
+        s.caret = caret;
+        s.sel = None;
         (text, d.len() == 6)
     };
     if complete {
@@ -1232,18 +1392,24 @@ fn on_backspace() {
     repaint_self();
 }
 
-/// Delete：删掉光标后面那一位
+/// Delete：有选区就删选区，否则删掉光标后面那一位
 fn on_delete() {
     let (text, complete) = {
         let mut s = state().lock().unwrap();
         let mut d: Vec<char> = digits(&s.hex).chars().collect();
         s.typed = true;
-        let caret = s.caret.min(d.len());
-        if caret < d.len() {
-            d.remove(caret);
+        let (lo, mut hi) = edit_range(&s);
+        if lo == hi && hi < d.len() {
+            hi += 1;
         }
+        if hi > lo {
+            d.drain(lo..hi);
+        }
+        let caret = lo.min(d.len());
         let text: String = d.iter().collect();
         s.hex = format!("#{text}");
+        s.caret = caret;
+        s.sel = None;
         (text, d.len() == 6)
     };
     if complete {
@@ -1255,22 +1421,170 @@ fn on_delete() {
     repaint_self();
 }
 
-/// 左右方向键：移动光标
-fn move_caret(delta: i32) {
+/// 左右方向键：移动光标；按着 Shift 就是扩选
+fn move_caret(delta: i32, shift: bool) {
     // 先把值取出来再调用：`state().lock()` 的临时守卫会活到整条语句结束，
     // 直接写 `set_caret(state().lock().unwrap().caret ...)` 的话，
     // 守卫还握着锁，set_caret 里再锁一次就是自己等自己 —— 当场卡死。
-    let caret = state().lock().unwrap().caret;
-    set_caret(caret as i32 + delta);
+    let (caret, anchor) = {
+        let s = state().lock().unwrap();
+        (s.caret, s.sel.map(|(a, _)| a).unwrap_or(s.caret))
+    };
+    if shift {
+        set_sel(anchor, caret as i32 + delta);
+    } else {
+        set_caret(caret as i32 + delta);
+    }
 }
 
-/// 把光标放到第 n 位（数字部分的下标）
+/// 把光标放到第 n 位（数字部分的下标），顺手清掉选区
 fn set_caret(n: i32) {
     {
         let mut s = state().lock().unwrap();
         let max = digits_len(&s.hex) as i32;
         s.caret = n.clamp(0, max) as usize;
+        s.sel = None;
         s.typed = true;
+    }
+    repaint_self();
+}
+
+/// 光标挪到第 n 位，同时把选区做成 `anchor..n`（Shift + 方向键 / 拖选）
+fn set_sel(anchor: usize, n: i32) {
+    {
+        let mut s = state().lock().unwrap();
+        let max = digits_len(&s.hex) as i32;
+        let caret = n.clamp(0, max) as usize;
+        s.caret = caret;
+        s.sel = Some((anchor.min(max as usize), caret));
+        s.typed = true;
+    }
+    repaint_self();
+}
+
+/// Home / End：光标跳到头上 / 尾上；按着 Shift 就是扩选
+fn caret_edge(to_end: bool) {
+    let (n, anchor) = {
+        let s = state().lock().unwrap();
+        (
+            digits_len(&s.hex),
+            s.sel.map(|(a, _)| a).unwrap_or(s.caret),
+        )
+    };
+    let target = if to_end { n as i32 } else { 0 };
+    if shift_down() {
+        set_sel(anchor, target);
+    } else {
+        set_caret(target);
+    }
+}
+
+/// 全选数字部分
+fn select_all() {
+    {
+        let mut s = state().lock().unwrap();
+        let n = digits_len(&s.hex);
+        s.caret = n;
+        s.sel = Some((0, n));
+        s.typed = true;
+    }
+    repaint_self();
+}
+
+/// 复制：有选区就复制选区（带 `#`），没选区就复制整串
+fn copy_sel() {
+    let text = {
+        let s = state().lock().unwrap();
+        match sel_norm(&s) {
+            Some((lo, hi)) => {
+                let d: Vec<char> = digits(&s.hex).chars().collect();
+                let t: String = d[lo..hi].iter().collect();
+                format!("#{t}")
+            }
+            None => s.hex.clone(),
+        }
+    };
+    if let Err(e) = crate::clip::set_text(&text) {
+        log::info(&format!("复制颜色失败：{e}"));
+    }
+}
+
+/// 剪切：复制选区并删掉它（没选区就什么也不做，和常见输入框一致）
+fn cut_sel() {
+    let (text, complete) = {
+        let mut s = state().lock().unwrap();
+        let Some((lo, hi)) = sel_norm(&s) else {
+            return;
+        };
+        let mut d: Vec<char> = digits(&s.hex).chars().collect();
+        let copied: String = d[lo..hi].iter().collect();
+        d.drain(lo..hi);
+        let text: String = d.iter().collect();
+        s.hex = format!("#{text}");
+        s.caret = lo.min(d.len());
+        s.sel = None;
+        s.typed = true;
+        (format!("#{copied}"), d.len() == 6)
+    };
+    if let Err(e) = crate::clip::set_text(&text) {
+        log::info(&format!("复制颜色失败：{e}"));
+    }
+    // 剪切之后剩下的可能还是完整颜色，按它改一次
+    let hex = state().lock().unwrap().hex.clone();
+    if complete {
+        if let Some(rgb) = crate::util::parse_hex(&hex) {
+            set_color(rgb, Some(hex));
+            return;
+        }
+    }
+    repaint_self();
+}
+
+/// 粘贴：从剪贴板取文本，只留十六进制字符，最多 6 位
+fn paste_sel() {
+    let Some(raw) = crate::clip::text() else {
+        return;
+    };
+    let ins: Vec<char> = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .take(6)
+        .collect();
+    if ins.is_empty() {
+        return;
+    }
+    let (text, complete) = {
+        let mut s = state().lock().unwrap();
+        let mut d: Vec<char> = digits(&s.hex).chars().collect();
+        let (mut lo, mut hi) = edit_range(&s);
+        if !s.typed {
+            // 和手输一样：没动过输入框时第一次粘贴 = 整串替换
+            lo = 0;
+            hi = d.len();
+            s.typed = true;
+        }
+        // 粘进去会超过 6 位（比如光标停在中间）就整串替换 —— 用户粘的大多是
+        // 一个完整颜色，硬塞进去一半反而是错的
+        let remaining = d.len() - (hi - lo);
+        if ins.len() + remaining > 6 {
+            lo = 0;
+            hi = d.len();
+        }
+        let n = ins.len();
+        d.splice(lo..hi, ins);
+        let caret = (lo + n).min(d.len());
+        let text: String = d.iter().collect();
+        s.hex = format!("#{text}");
+        s.caret = caret;
+        s.sel = None;
+        (text, d.len() == 6)
+    };
+    if complete {
+        if let Some(rgb) = crate::util::parse_hex(&text) {
+            set_color(rgb, Some(format!("#{text}")));
+            return;
+        }
     }
     repaint_self();
 }
@@ -1291,41 +1605,66 @@ fn repaint_self() {
 
 // —— 吸管 ——
 
-/// 开始吸管取色：把设置窗口和调色板收起来，弹出放大镜跟着鼠标走
+/// 开始吸管取色：收起设置窗口和调色板，铺一张全屏快照当「取色板」
 ///
-/// 鼠标事件用**全局钩子**收，不用放大镜窗口自己的消息 ——
-/// 放大镜要跟着鼠标走，它本身不该挡着光标；而且窗口一隐藏就收不到焦点，
-/// 靠窗口消息的话「按下 / 松开」经常收不到，表现就是「吸管没反应」。
+/// 顺序很关键：先把我们自己的窗口藏起来 → 等桌面重画完 → 再截屏。
+/// 反过来的话，快照里会留下我们自己的设置窗口。
 fn begin_pick() {
+    // 自己的界面先让开，别把用户吸到自己的颜色
+    // （锁先取出句柄再 ShowWindow：ShowWindow 会同步派发消息）
+    let self_hwnd = { state().lock().unwrap().hwnd };
+    unsafe {
+        if let Some(h) = self_hwnd {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        let _ = crate::settings::hide();
+    }
+    // 刚藏起来的窗口露出的那块区域，要由底下的软件自己重画才算数；
+    // 留一点时间给它们（实测 120ms 足够，画面早就是静止的了）
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let snap = match create_shield() {
+        Ok(s) => s,
+        Err(e) => {
+            log::info(&format!("吸管：创建取色遮罩失败：{e}"));
+            end_pick(None);
+            return;
+        }
+    };
     let mag = match create_magnifier() {
         Ok(m) => m,
         Err(e) => {
             log::info(&format!("创建放大镜失败：{e}"));
+            {
+                let mut s = state().lock().unwrap();
+                s.snap = Some(snap);
+            }
+            end_pick(None);
             return;
         }
     };
     {
         let mut s = state().lock().unwrap();
         s.mag = Some(mag);
+        s.snap = Some(snap);
         s.picking = true;
         // 新的一轮：清掉上次的落点，第一次 update 必定摆一次位置
         s.mag_pos = (i32::MIN, i32::MIN);
     }
+    let shield = { state().lock().unwrap().snap.as_ref().map(|s| s.hwnd) };
     unsafe {
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(pick_hook), None, 0).ok();
-        if hook.is_none() {
-            log::info("吸管：安装鼠标钩子失败");
+        if let Some(sh) = shield {
+            let _ = ShowWindow(sh, SW_SHOW);
+            // 桌面上还有别的置顶窗口（任务栏），显式再顶一次
+            let _ = SetWindowPos(sh, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            // 拿到前台 + 焦点：点击落在遮罩上，Esc 也才收得到
+            let _ = SetForegroundWindow(sh);
+            let _ = SetFocus(Some(sh));
+            let _ = SetCapture(sh);
+            // 先把快照画上去，再放放大镜（放大镜取色的就是这块快照）
+            let _ = UpdateWindow(sh);
         }
-        state().lock().unwrap().hook = hook;
-        // 自己的界面先让开，别把用户吸到自己的颜色
-        // （锁先取出句柄再 ShowWindow：ShowWindow 会同步派发消息）
-        let self_hwnd = { state().lock().unwrap().hwnd };
-        if let Some(h) = self_hwnd {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
-        let _ = crate::settings::hide();
         let _ = ShowWindow(mag, SW_SHOW);
-        let _ = SetCapture(mag);
         let _ = SetCursor(LoadCursorW(None, IDC_CROSS).ok());
     }
     update_magnifier();
@@ -1333,25 +1672,29 @@ fn begin_pick() {
 
 /// 结束吸管：取色 / 取消
 fn end_pick(commit: Option<(u8, u8, u8)>) {
-    let (mag, hook) = {
+    let (mag, snap) = {
         let mut s = state().lock().unwrap();
         s.picking = false;
-        (s.mag.take(), s.hook.take())
+        (s.mag.take(), s.snap.take())
     };
     unsafe {
-        if let Some(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
         let _ = ReleaseCapture();
         if let Some(m) = mag {
             let _ = ShowWindow(m, SW_HIDE);
             let _ = DestroyWindow(m);
+        }
+        if let Some(sn) = snap {
+            let _ = ShowWindow(sn.hwnd, SW_HIDE);
+            let _ = DestroyWindow(sn.hwnd);
+            sn.release();
         }
         // 把自己的界面放回来：先设置窗口（它是调色板的宿主），再调色板
         let _ = crate::settings::show();
         let self_hwnd = { state().lock().unwrap().hwnd };
         if let Some(h) = self_hwnd {
             let _ = ShowWindow(h, SW_SHOW);
+            // 遮罩把焦点带走了，还回来，hex 框才能直接接着敲键盘
+            let _ = SetFocus(Some(h));
         }
     }
     if let Some(rgb) = commit {
@@ -1361,28 +1704,154 @@ fn end_pick(commit: Option<(u8, u8, u8)>) {
     repaint_self();
 }
 
-/// 吸管期间的全局鼠标钩子
-unsafe extern "system" fn pick_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        match wp.0 as u32 {
-            WM_MOUSEMOVE => {
-                // 十字光标：钩子跑在目标窗口处理消息之前，这时设才留得住。
-                // 放大镜的**位置**不在这里更新 —— 这个回调必须尽快返回，
-                // 超时一次系统就会摘掉整个钩子（连点选都失效）；移动交给
-                // 放大镜自己的 15ms 计时器。
-                let _ = SetCursor(LoadCursorW(None, IDC_CROSS).ok());
-            }
-            WM_LBUTTONUP => {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let rgb = pixel_at(pt.x, pt.y);
-                end_pick(rgb);
-            }
-            WM_RBUTTONUP => end_pick(None),
-            _ => {}
+/// 建全屏遮罩：截一张虚拟桌面的快照，再用一个普通窗口把它铺满
+fn create_shield() -> Result<Snap, String> {
+    unsafe {
+        let virt = crate::geom::virtual_rect();
+        let (w, h) = (virt.right - virt.left, virt.bottom - virt.top);
+        if w <= 0 || h <= 0 {
+            return Err(format!("虚拟屏尺寸异常 {w}x{h}"));
         }
+
+        // 1. 截屏：CAPTUREBLT 把分层窗口（提示框、菜单）也算进去，否则会漏一块
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err("取屏幕 DC 失败".into());
+        }
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        if bmp.is_invalid() {
+            let _ = ReleaseDC(None, screen);
+            let _ = DeleteDC(dc);
+            return Err("建快照位图失败".into());
+        }
+        let old = SelectObject(dc, HGDIOBJ(bmp.0));
+        let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+        let shot = BitBlt(dc, 0, 0, w, h, Some(screen), virt.left, virt.top, rop).is_ok();
+        let _ = ReleaseDC(None, screen);
+        if !shot {
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            return Err("截屏失败".into());
+        }
+
+        // 2. 遮罩窗口：**普通**窗口（不是分层、不是穿透），点击才会落在它身上；
+        //    WS_EX_TOOLWINDOW 让它别出现在 Alt+Tab 里
+        let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let cls = wide(SHIELD_CLASS);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(shield_proc),
+            hInstance: hinstance.into(),
+            // 类光标也设成十字：WM_SETCURSOR 被别的情况绕过时也不会闪回箭头
+            hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+            lpszClassName: windows::core::PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            windows::core::PCWSTR(cls.as_ptr()),
+            windows::core::PCWSTR::null(),
+            WS_POPUP,
+            virt.left,
+            virt.top,
+            w,
+            h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        );
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return Err(e.to_string());
+            }
+        };
+        Ok(Snap {
+            hwnd,
+            dc,
+            bmp,
+            old,
+            x: virt.left,
+            y: virt.top,
+        })
     }
-    CallNextHookEx(None, code, wp, lp)
+}
+
+/// 把快照按脏矩形画到遮罩上（1:1，不缩放，颜色绝对不变）
+fn paint_shield(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let r = ps.rcPaint;
+        let src = {
+            let s = state().lock().unwrap();
+            s.snap.as_ref().map(|sn| (sn.dc, sn.x, sn.y))
+        };
+        if let Some((dc, ox, oy)) = src {
+            let _ = BitBlt(
+                hdc,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                Some(dc),
+                r.left + ox,
+                r.top + oy,
+                SRCCOPY,
+            );
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 遮罩窗口的消息：点击 = 取色，右键 / Esc = 取消
+///
+/// 它盖住了整个桌面，所以这些消息**不可能**漏到别的软件 —— 这正是修
+/// 「点在别人按钮上把按钮按下去了」的关键。
+unsafe extern "system" fn shield_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_shield(hwnd);
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let _ = SetCursor(LoadCursorW(None, IDC_CROSS).ok());
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            // 遮罩没有自己的光标，系统每次移动都按客户区默认值重置，得跟着设
+            let _ = SetCursor(LoadCursorW(None, IDC_CROSS).ok());
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => LRESULT(0),
+        WM_LBUTTONUP => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let rgb = pixel_at(pt.x, pt.y);
+            end_pick(rgb);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            end_pick(None);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = (wp.0 & 0xffff) as u32;
+            if vk == VK_ESCAPE.0 as u32 {
+                end_pick(None);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }
 
 /// 放大镜跟着鼠标走，并刷新显示
@@ -1390,6 +1859,12 @@ unsafe extern "system" fn pick_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
 /// 由放大镜自己的 15ms 计时器驱动（`MAG_TIMER`）。光标没挪动就直接返回 ——
 /// 不然吸管待机时每秒 60 多次取屏重绘，白烧 CPU。
 fn update_magnifier() {
+    // 兜底：万一遮罩没抢到焦点（前台锁定、别的软件抢焦点），Esc 也必须能退出。
+    // 15ms 一轮，按下就断开，不会漏。
+    if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 } {
+        end_pick(None);
+        return;
+    }
     let mag = {
         let mut s = state().lock().unwrap();
         let Some(m) = s.mag else { return };
@@ -1451,11 +1926,8 @@ fn create_magnifier() -> Result<HWND, String> {
             None,
         )
         .map_err(|e| e.to_string())?;
-        // 跟随鼠标靠**自己的计时器**，不靠钩子转发的移动事件：
-        // 鼠标钩子的回调有超时限制（`LowLevelHooksTimeout`，默认几百毫秒），
-        // 一旦回调里做了取屏 + 重绘这种重活、超时一次，系统会**悄悄摘掉钩子**，
-        // 表现就是「放大镜钉在原地不动了」（Win10 上遇到过，Win11 因为更快没露）。
-        // 钩子现在只负责按键，移动交给这个 15ms 的计时器。
+        // 跟随鼠标靠**自己的计时器**，不靠鼠标消息：遮罩盖着屏幕，鼠标移动全被
+        // 它吃掉；而且 15ms 一轮也够稳，不会像低层钩子那样一次超时就被系统摘掉。
         let _ = SetTimer(Some(hwnd), MAG_TIMER, 15, None);
         Ok(hwnd)
     }
@@ -1490,11 +1962,23 @@ unsafe extern "system" fn mag_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// 读屏幕上一个物理像素的颜色
+///
+/// 吸管期间从**快照**里读：这时候屏幕已被遮罩盖住，读屏幕等于读我们自己的
+/// 遮罩，而且还要赌它画完了没有；快照就是用户眼睛看到的那一帧，最准。
 fn pixel_at(x: i32, y: i32) -> Option<(u8, u8, u8)> {
     unsafe {
-        let dc = GetDC(None);
-        let c = GetPixel(dc, x, y);
-        let _ = ReleaseDC(None, dc);
+        let shot = {
+            let s = state().lock().unwrap();
+            s.snap.as_ref().map(|sn| (sn.dc, sn.x, sn.y))
+        };
+        let (dc, ox, oy, own) = match shot {
+            Some((dc, ox, oy)) => (dc, ox, oy, false),
+            None => (GetDC(None), 0, 0, true),
+        };
+        let c = GetPixel(dc, x - ox, y - oy);
+        if own {
+            let _ = ReleaseDC(None, dc);
+        }
         if c.0 == CLR_INVALID {
             return None;
         }
@@ -1509,7 +1993,16 @@ fn pixel_at(x: i32, y: i32) -> Option<(u8, u8, u8)> {
 /// 截取光标周围一小块屏幕
 fn sample_region(cx: i32, cy: i32, n: i32) -> Option<Vec<u8>> {
     unsafe {
-        let screen = GetDC(None);
+        // 吸管期间从快照里取（屏幕被遮罩盖住了，读屏幕读到的也是快照，
+        // 但快照不受遮罩重绘时机影响，永远是对的）
+        let shot = {
+            let s = state().lock().unwrap();
+            s.snap.as_ref().map(|sn| (sn.dc, sn.x, sn.y))
+        };
+        let (screen, ox, oy, own) = match shot {
+            Some((dc, ox, oy)) => (dc, ox, oy, false),
+            None => (GetDC(None), 0, 0, true),
+        };
         let mem = CreateCompatibleDC(Some(screen));
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmi = BITMAPINFO {
@@ -1537,8 +2030,8 @@ fn sample_region(cx: i32, cy: i32, n: i32) -> Option<Vec<u8>> {
             n,
             n,
             Some(screen),
-            cx - n / 2,
-            cy - n / 2,
+            cx - n / 2 - ox,
+            cy - n / 2 - oy,
             SRCCOPY,
         )
         .is_ok();
@@ -1550,7 +2043,9 @@ fn sample_region(cx: i32, cy: i32, n: i32) -> Option<Vec<u8>> {
         SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let _ = DeleteDC(mem);
-        let _ = ReleaseDC(None, screen);
+        if own {
+            let _ = ReleaseDC(None, screen);
+        }
         if ok {
             Some(px)
         } else {
@@ -1649,5 +2144,40 @@ mod tests {
         // 单字符与累加一致（'#' 比数字宽，但都必须是正数）
         assert!(g.text_w_exact("#") > 0);
         assert_eq!(g.text_w_exact(""), 0);
+    }
+
+    /// 常用色只剩一行（白 → 黑）：色卡全部同高，SV 方块紧跟在它下面
+    ///
+    /// 去掉第二行彩色之后，窗口高度要跟着收一行；这条测试防的是
+    /// 「色卡改少了、`sv_y` 还按两行算」这种留一大块空白的回归。
+    #[test]
+    fn 常用色只有一行() {
+        let (h, hits) = layout(1.0);
+        let presets: Vec<(Hit, RECT)> = hits
+            .iter()
+            .filter(|(hit, _)| matches!(hit, Hit::Preset(_)))
+            .copied()
+            .collect();
+        assert_eq!(presets.len(), PRESETS.len());
+        assert_eq!(presets.len(), 10);
+        let top = presets[0].1.top;
+        assert!(
+            presets.iter().all(|(_, r)| r.top == top),
+            "常用色应该只剩一行"
+        );
+        // 一行 = 标题 + 边距 + 一颗色卡 + 间隙 + 8，SV 方块就贴在这之后
+        let sv = hits
+            .iter()
+            .find(|(hit, _)| *hit == Hit::Sv)
+            .map(|(_, r)| *r)
+            .expect("没有 SV 方块");
+        assert_eq!(sv.top, top + 24 + 4 + 8);
+        // 底部 hex 框还在窗口里（高度没算漏）
+        let hex = hits
+            .iter()
+            .find(|(hit, _)| *hit == Hit::Hex)
+            .map(|(_, r)| *r)
+            .expect("没有 hex 输入框");
+        assert!(hex.bottom < h, "hex 输入框掉到窗口外面了：{hex:?} / h={h}");
     }
 }
