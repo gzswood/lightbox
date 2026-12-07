@@ -2241,21 +2241,29 @@ fn paint_look(
         let rgb = crate::util::parse_hex(hex).unwrap_or((0x5A, 0x60, 0x6B));
         let hot = hover == Some(Hit::Swatch(target));
         let sh = rect.bottom - rect.top;
+        let cw = rect.right - rect.left;
+
+        // 和「主界面模式」的选项卡同一套外观：浅底 + 1px 常态描边，圆角 6，
+        // 悬停只把底色压深一档、边框不动。色块相当于选项卡右边那颗单选点，
+        // 这里挪到左边当「图标」，名称与色值的字号也跟选项卡标题对齐。
+        let rad = r(6.0);
         g.fill_round_aa(
             rect.left,
             rect.top,
-            rect.right - rect.left,
+            cw,
             sh,
-            r(7.0),
+            rad,
             if hot {
-                theme::mix(col.bg, col.fg, 0.14)
+                theme::mix(col.sunken, col.fg, 0.06)
             } else {
-                theme::mix(col.bg, col.fg, 0.07)
+                col.sunken
             },
         );
-        let sw = r(26.0);
-        g.swatch(rect.left + r(8.0), rect.top + (sh - sw) / 2, sw, sw, rgb);
-        g.font(r(11.0), false);
+        g.stroke_round_aa(rect.left, rect.top, cw, sh, rad, col.line, 1);
+
+        let sw = r(24.0);
+        g.swatch(rect.left + r(12.0), rect.top + (sh - sw) / 2, sw, sw, rgb);
+        g.font(r(12.0), false);
         g.text(
             rect.left + r(46.0),
             rect.top,
@@ -2265,11 +2273,11 @@ fn paint_look(
             col.fg,
             Align::Left,
         );
-        g.font(r(10.0), false);
+        g.font(r(12.0), false);
         g.text(
             rect.left + r(46.0),
             rect.top,
-            rect.right - rect.left - r(56.0),
+            cw - r(58.0),
             sh,
             &hex.to_uppercase(),
             col.muted,

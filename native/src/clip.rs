@@ -1,10 +1,10 @@
-//! 剪贴板：面板图标的「复制 / 粘贴」。
+//! 剪贴板：面板图标的「复制 / 粘贴」，以及调色板 hex 输入框的文本复制粘贴。
 //!
-//! 只认**文件列表**（`CF_HDROP`）这一种格式：复制时把盒子里的 `.lnk` 路径放上去
-//! （资源管理器也能直接粘），粘贴时再取回来。
+//! 图标那边只认**文件列表**（`CF_HDROP`）这一种格式：复制时把盒子里的 `.lnk`
+//! 路径放上去（资源管理器也能直接粘），粘贴时再取回来。文本 / 图片 / HTML
+//! 一概不碰 —— 盒子里装的是快捷方式，粘一段文字或一张截图进来没有任何意义。
 //!
-//! 文本 / 图片 / HTML 这些一概不碰 —— 盒子里装的是快捷方式，粘一段文字或一张
-//! 截图进来没有任何意义。用户要的就是「只识别快捷方式这类信息」。
+//! 文本（`CF_UNICODETEXT`）只给调色板的 hex 输入框用，见 `set_text` / `text`。
 
 use std::path::Path;
 
@@ -12,7 +12,8 @@ use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 
 /// 把一个文件列表放进剪贴板。
 ///
@@ -75,6 +76,66 @@ pub fn pasteable() -> Vec<String> {
 /// 现在有没有东西可粘（右键菜单靠它决定「粘贴」是不是灰的）
 pub fn can_paste() -> bool {
     !pasteable().is_empty()
+}
+
+/// 把一段文本放进剪贴板（给调色板 hex 输入框的「复制」用）。
+///
+/// 和 `set_files` 一样：内存块交出去成功之后就不能再自己释放。
+pub fn set_text(text: &str) -> Result<(), String> {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hg = GlobalAlloc(GHND, utf16.len() * 2)
+            .map_err(|e| format!("分配剪贴板内存失败：{e}"))?;
+        let p = GlobalLock(hg);
+        if p.is_null() {
+            let _ = GlobalFree(Some(hg));
+            return Err("锁定剪贴板内存失败".into());
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), p as *mut u16, utf16.len());
+        let _ = GlobalUnlock(hg);
+        OpenClipboard(None).map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        let _ = EmptyClipboard();
+        let r = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0)));
+        let _ = CloseClipboard();
+        if let Err(e) = r {
+            let _ = GlobalFree(Some(hg));
+            return Err(format!("写入剪贴板失败：{e}"));
+        }
+    }
+    Ok(())
+}
+
+/// 剪贴板里的文本（没有文本格式就是 `None`）。
+///
+/// 长度封顶 64K 个 UTF-16 单元：剪贴板里的东西不可信，遇到没有结尾 0 的
+/// 脏数据就别一路扫下去。
+pub fn text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let out = match GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            Ok(h) if !h.is_invalid() => {
+                let hg = HGLOBAL(h.0);
+                let p = GlobalLock(hg);
+                if p.is_null() {
+                    None
+                } else {
+                    let base = p as *const u16;
+                    let mut len = 0usize;
+                    while len < 0x1_0000 && *base.add(len) != 0 {
+                        len += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(base, len));
+                    let _ = GlobalUnlock(hg);
+                    Some(s)
+                }
+            }
+            _ => None,
+        };
+        let _ = CloseClipboard();
+        out
+    }
 }
 
 #[cfg(test)]
