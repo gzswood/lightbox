@@ -13,7 +13,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, HDC, HFONT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::Ime::{
@@ -21,11 +23,13 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    GetForegroundWindow,
     GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
     HWND_TOPMOST, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_PAINT,
     WM_IME_COMPOSITION, WM_KEYDOWN, WM_SETFONT, WM_SETTEXT, WNDCLASSW, WS_CHILD,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, IDC_ARROW, SW_SHOW,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WA_INACTIVE, WNDPROC,
@@ -39,12 +43,19 @@ use crate::log;
 
 const CLASS_NAME: &str = "LightBoxRename";
 
-/// 输入框四周的留白
+/// 输入框四周的留白（盒子名）
 const D_PAD: f32 = 5.0;
-/// 输入框的高
+/// 输入框的高（盒子名）
 const D_EDIT_H: f32 = 26.0;
 /// 字号（跟面板标题一致）
 const D_FONT: f32 = 13.0;
+// ── 图标改名：框要窄、要矮，落在图标名字那一行 ──
+// 盒子名那个大框（26 + 两侧 5）高 36px，摆在只高一行（15px）的名字区上会
+// 盖住半个图标，看着就不像在改名字。这里单独给一套小一号的尺寸。
+const D_ITEM_PAD: f32 = 3.0;
+const D_ITEM_EDIT_H: f32 = 21.0;
+/// 图标名字号（跟面板里的图标名一致：12px）
+const D_ITEM_FONT: f32 = 12.0;
 /// 输入框宽度上限
 const D_W_MAX: f32 = 260.0;
 
@@ -72,6 +83,12 @@ struct RenameState {
     target: Option<Target>,
     font: Option<HFONT>,
     brush: Option<HBRUSH>,
+    /// 改名窗自己的底色刷（和面板底色一致）。
+    ///
+    /// 这个窗以前完全不画背景（`WM_ERASEBKGND` 直接返回 1），输入框只占中间
+    /// 那一块，四周的留白就成了「透出来的」——面板标题从边框和输入框下沿
+    /// 露出半个汉字。现在把整块客户区刷成面板底色，标题彻底被盖住。
+    bg_brush: Option<HBRUSH>,
     /// 正在提交：防止「提交 → 销毁 → 失焦 → 再提交」递归
     committing: bool,
     /// 这个窗口真正被激活过没有。
@@ -101,6 +118,7 @@ fn state() -> &'static Mutex<RenameState> {
             target: None,
             font: None,
             brush: None,
+            bg_brush: None,
             committing: false,
             activated: false,
             ime_word: false,
@@ -140,31 +158,41 @@ pub fn renaming_box() -> bool {
 
 /// 打开改名窗。
 ///
-/// `at` 是输入框要占的位置（屏幕坐标）：改盒子名时是面板标题那块（左对齐），
-/// 改图标名时是那个图标的格子（居中盖在格子上）。`owner` 是弹出面板的窗口句柄。
+/// `at` 是输入框要对齐的那块区域（屏幕坐标）：改盒子名时是面板标题那块（左对齐），
+/// 改图标名时是那个图标**名字占的那一行**（水平居中、垂直以这一行为准）。
+/// `owner` 是弹出面板的窗口句柄。
 pub fn open(target: Target, name: &str, at: RECT, scale: f32, owner: HWND) {
     close();
-    // 图标格子比盒子标题窄，输入框要摆正中间；盒子名是左对齐的文字，跟着左边走
-    let centered = matches!(target, Target::Item { .. });
+    // 图标名是窄窄的一行字，框要小一号；盒子名是标题栏那么大一块，用大框
+    let item = matches!(target, Target::Item { .. });
     let r = |v: f32| (v * scale).round() as i32;
-    let pad = r(D_PAD);
+    let pad = r(if item { D_ITEM_PAD } else { D_PAD });
+    let font_px = if item { D_ITEM_FONT } else { D_FONT };
     // 改名框跟着弹窗字体走（已固定为微软雅黑 12px，倍率恒为 1）
     let family = crate::config::default_panel_font();
     let font_scale = 1.0f32;
-    let edit_h = (D_EDIT_H * scale * font_scale).round() as i32;
+    let edit_h = (if item { D_ITEM_EDIT_H } else { D_EDIT_H } * scale * font_scale).round() as i32;
     let h = edit_h + pad * 2;
-    // 宽度：跟着名字长度走（至少 120），**不**按面板标题区宽度封顶 ——
+    // 宽度：跟着名字长度走，**不**按面板标题区宽度封顶 ——
     // 面板窄的时候按标题区宽度算，输入框会被压成一条缝，没法改字
-    let text_w = crate::render::text(name, r(D_FONT), true)
+    let text_w = crate::render::text(name, (font_px * scale).round() as i32, true)
         .map(|t| t.w)
         .unwrap_or(0);
-    let w = (text_w + r(24.0)).clamp(r(120.0), r(D_W_MAX));
-    let x = if centered {
-        at.left + ((at.right - at.left) - w) / 2
+    let band_w = (at.right - at.left).max(1);
+    let w = if item {
+        // 图标名：至少和名字那一行一样宽，长了往外扩（Windows 也一样）
+        (text_w + r(20.0)).clamp(band_w.min(r(D_W_MAX)), r(D_W_MAX))
+    } else {
+        (text_w + r(24.0)).clamp(r(120.0), r(D_W_MAX))
+    };
+    let x = if item {
+        at.left + (band_w - w) / 2
     } else {
         at.left
     };
-    let y = at.top + ((at.bottom - at.top - h) / 2).max(0);
+    // 垂直：以 `at` 的中线为准。图标名那一行只有 15px 高、框有 21px，
+    // 居中的结果是框从图标下沿往下铺，正好盖住名字 —— 和桌面重命名一样。
+    let y = at.top + (at.bottom - at.top - h) / 2;
 
     let hwnd = match create_window(x, y, w, h, owner) {
         Ok(x) => x,
@@ -173,7 +201,7 @@ pub fn open(target: Target, name: &str, at: RECT, scale: f32, owner: HWND) {
             return;
         }
     };
-    let edit = create_edit(hwnd, w, h, pad, scale, name, &family, font_scale);
+    let edit = create_edit(hwnd, w, h, pad, scale, name, &family, font_scale, font_px);
     {
         let mut s = state().lock().unwrap();
         s.hwnd = Some(hwnd);
@@ -230,7 +258,7 @@ unsafe fn focus_edit(hwnd: HWND, edit: HWND) {
 
 /// 关掉改名窗（不提交）
 pub fn close() {
-    let (hwnd, font, brush) = {
+    let (hwnd, font, brush, bg_brush) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
         s.edit = None;
@@ -239,7 +267,8 @@ pub fn close() {
         s.activated = false;
         let f = s.font.take();
         let b = s.brush.take();
-        (h, f, b)
+        let bb = s.bg_brush.take();
+        (h, f, b, bb)
     };
     unsafe {
         if let Some(h) = hwnd {
@@ -249,6 +278,9 @@ pub fn close() {
             let _ = DeleteObject(f.into());
         }
         if let Some(b) = brush {
+            let _ = DeleteObject(b.into());
+        }
+        if let Some(b) = bg_brush {
             let _ = DeleteObject(b.into());
         }
     }
@@ -376,7 +408,19 @@ fn sunken_color(bg: (u8, u8, u8)) -> (u8, u8, u8) {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => LRESULT(1),
+        WM_ERASEBKGND => {
+            // 整块刷面板底色：输入框之外的留白必须是不透明的，
+            // 否则下面面板的标题会从边框和输入框下沿露出来
+            fill_bg(hwnd, HDC(wp.0 as *mut core::ffi::c_void));
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            fill_bg(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
         WM_CTLCOLOREDIT => {
             let bg = bg_color();
             let sunken = sunken_color(bg);
@@ -426,6 +470,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+/// 把整块客户区刷成面板底色
+fn fill_bg(hwnd: HWND, hdc: HDC) {
+    let brush = state().lock().unwrap().bg_brush;
+    let Some(b) = brush else { return };
+    let mut rc = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let _ = FillRect(hdc, &rc, b);
+        }
+    }
+}
+
 /// 输入框里是不是正在用输入法组字
 ///
 /// 组字过程中回车是「选词」，不能当成「提交名字」—— 否则中文名字根本打不出来。
@@ -471,9 +527,15 @@ fn create_window(x: i32, y: i32, w: i32, h: i32, owner: HWND) -> Result<HWND, St
         .map_err(|e| e.to_string())?;
         round_corners(hwnd, w, h);
         // 输入框的底刷：文字背景要跟凹槽色一致
-        let sunken = sunken_color(bg_color());
+        let bg = bg_color();
+        let sunken = sunken_color(bg);
         let brush = CreateSolidBrush(crate::ui::colorref(sunken.0, sunken.1, sunken.2));
-        state().lock().unwrap().brush = Some(brush);
+        let bg_brush = CreateSolidBrush(crate::ui::colorref(bg.0, bg.1, bg.2));
+        {
+            let mut s = state().lock().unwrap();
+            s.brush = Some(brush);
+            s.bg_brush = Some(bg_brush);
+        }
         Ok(hwnd)
     }
 }
@@ -510,12 +572,13 @@ fn create_edit(
     name: &str,
     family: &str,
     font_scale: f32,
+    font_px: f32,
 ) -> HWND {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap();
         let cls = wide("EDIT");
         let font = crate::ui::create_font_named(
-            (D_FONT * scale * font_scale).round() as i32,
+            (font_px * scale * font_scale).round() as i32,
             true,
             family,
         );

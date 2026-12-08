@@ -1920,7 +1920,7 @@ fn paint_boxes(
                 ir,
                 b,
                 row_bg,
-                col.accent,
+                col.fg,
                 hover == Some(Hit::BoxIcon(i)),
                 c.scale,
             );
@@ -3053,12 +3053,21 @@ fn draw_box_icon(
     rect: RECT,
     b: &config::BoxConfig,
     bg: (u8, u8, u8),
-    accent: (u8, u8, u8),
+    fg: (u8, u8, u8),
     hot: bool,
     scale: f32,
 ) {
     let r = |v: f32| (v * scale).round() as i32;
     let side = rect.right - rect.left;
+    // 悬停：图标那一格的底色压深一档（和名字悬停同一档），往外放 2px 让它在
+    // 图标周围也露得出来 —— 图标本身几乎铺满整格。这个颜色必须同时交给
+    // 下面的 blit_bgra 当合成底色：它按 SRCCOPY 逐像素覆盖，用行底色合成
+    // 会把这块加深整个抹掉（之前「移上去没有任何变化」就是这里）。
+    let cell_bg = if hot {
+        theme::mix(bg, fg, 0.06)
+    } else {
+        bg
+    };
     if hot {
         g.fill_round_aa(
             rect.left - r(2.0),
@@ -3066,7 +3075,7 @@ fn draw_box_icon(
             side + r(4.0),
             side + r(4.0),
             r(8.0),
-            theme::mix(bg, accent, 0.25),
+            cell_bg,
         );
     }
     match box_icon_bitmap(b) {
@@ -3078,7 +3087,7 @@ fn draw_box_icon(
                 rect.top + (side - tmp.h) / 2,
                 tmp.w,
                 tmp.h,
-                bg,
+                cell_bg,
                 &tmp.px,
             );
         }
@@ -3091,7 +3100,7 @@ fn draw_box_icon(
                 rect.top + (side - glyph.h) / 2,
                 glyph.w,
                 glyph.h,
-                bg,
+                cell_bg,
                 &glyph.px,
             );
         }
@@ -3109,28 +3118,10 @@ fn scale_fit(src: &IconBmp, size: i32) -> IconBmp {
     if dw == src.w && dh == src.h {
         src.clone()
     } else {
-        scale_bilinear(src, dw, dh)
+        // 面积平均 / 双线性：原来那个「双线性」其实是取整点采样，
+        // 图标缩小时圆角和细线全是锯齿
+        crate::render::resample(src, dw, dh)
     }
-}
-
-/// 双线性缩放
-fn scale_bilinear(src: &IconBmp, dw: i32, dh: i32) -> IconBmp {
-    let mut out = IconBmp::empty(dw.max(0), dh.max(0));
-    if dw <= 0 || dh <= 0 || src.w <= 0 || src.h <= 0 {
-        return out;
-    }
-    for y in 0..dh {
-        for x in 0..dw {
-            let sx = ((x as f32 + 0.5) * src.w as f32 / dw as f32 - 0.5)
-                .clamp(0.0, (src.w - 1) as f32) as i32;
-            let sy = ((y as f32 + 0.5) * src.h as f32 / dh as f32 - 0.5)
-                .clamp(0.0, (src.h - 1) as f32) as i32;
-            let i = (sy * src.w + sx) as usize * 4;
-            let o = (y * dw + x) as usize * 4;
-            out.px[o..o + 4].copy_from_slice(&src.px[i..i + 4]);
-        }
-    }
-    out
 }
 
 /// 把一张非预乘 BGRA 图标贴到 GDI 上。

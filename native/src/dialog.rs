@@ -144,6 +144,24 @@ pub fn tell(owner: Option<HWND>, msg: &str) {
     }
 }
 
+/// 启动失败的提示框。
+///
+/// 面板 / 右键菜单以前只把失败写进日志，用户看到的就是「点了一下，
+/// 什么都没发生」。这里按系统那套说法给个明确提示：目标程序不在了
+/// （卸载 / 移动 / 删除）和非「不存在」类失败分开措辞。
+pub fn tell_launch_error(name: &str, err: &str) {
+    let msg = if err.contains("不存在") {
+        format!(
+            "找不到 \"{name}\"。\n\n\
+             快捷方式指向的程序可能已被卸载、移动或删除。\n\
+             可以右键这个图标选择「删除」把它清理掉。"
+        )
+    } else {
+        format!("无法启动 \"{name}\"。\n\n{err}")
+    };
+    tell(None, &msg);
+}
+
 /// 确认框：点「确定」返回 true；点「取消」、直接关窗、或者已有弹窗开着
 /// （说明用户连点了两下）都返回 false —— 一律当作「不动手」。
 pub fn ask(owner: Option<HWND>, msg: &str) -> bool {
