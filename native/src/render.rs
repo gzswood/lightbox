@@ -40,6 +40,106 @@ impl IconBmp {
     }
 }
 
+/// 高质量缩放：缩小走**面积平均**（盒式滤波），放大走双线性，
+/// 全部在预乘 alpha 下插值后再反预乘。
+///
+/// 为什么不能直接按最近邻取点：面板里 64px 的图标要画成 36px（125% 缩放下
+/// 45px），点采样会把圆角切出锯齿、细线断成虚线，看起来全是颗粒；
+/// 而预乘再插值是为了不让透明像素（RGB=0）把边缘越描越黑。
+pub fn resample(src: &IconBmp, dw: i32, dh: i32) -> IconBmp {
+    if dw <= 0 || dh <= 0 || src.w <= 0 || src.h <= 0 {
+        return IconBmp::empty(dw.max(0), dh.max(0));
+    }
+    if dw == src.w && dh == src.h {
+        return src.clone();
+    }
+    let mut out = IconBmp::empty(dw, dh);
+    if dw < src.w || dh < src.h {
+        // 面积平均：目标像素盖住源图多少，就按覆盖面积加权平均多少
+        let rx = src.w as f32 / dw as f32;
+        let ry = src.h as f32 / dh as f32;
+        for y in 0..dh {
+            let y0 = y as f32 * ry;
+            let y1 = y0 + ry;
+            let iy0 = y0.floor() as i32;
+            let iy1 = (y1.ceil() as i32).min(src.h);
+            for x in 0..dw {
+                let x0 = x as f32 * rx;
+                let x1 = x0 + rx;
+                let ix0 = x0.floor() as i32;
+                let ix1 = (x1.ceil() as i32).min(src.w);
+                let (mut pb, mut pg, mut pr, mut pa, mut wsum) = (0f32, 0f32, 0f32, 0f32, 0f32);
+                for sy in iy0..iy1 {
+                    let wy = (y1.min(sy as f32 + 1.0) - y0.max(sy as f32)).max(0.0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for sx in ix0..ix1 {
+                        let wx = (x1.min(sx as f32 + 1.0) - x0.max(sx as f32)).max(0.0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let i = (sy * src.w + sx) as usize * 4;
+                        let a = src.px[i + 3] as f32 / 255.0;
+                        pb += src.px[i] as f32 * a * w;
+                        pg += src.px[i + 1] as f32 * a * w;
+                        pr += src.px[i + 2] as f32 * a * w;
+                        pa += a * w;
+                        wsum += w;
+                    }
+                }
+                if wsum > 0.0 && pa > 0.0 {
+                    let o = (y * dw + x) as usize * 4;
+                    out.px[o] = (pb / pa).round().min(255.0) as u8;
+                    out.px[o + 1] = (pg / pa).round().min(255.0) as u8;
+                    out.px[o + 2] = (pr / pa).round().min(255.0) as u8;
+                    out.px[o + 3] = (pa / wsum * 255.0).round().min(255.0) as u8;
+                }
+            }
+        }
+    } else {
+        // 双线性放大
+        let gx = src.w as f32 / dw as f32;
+        let gy = src.h as f32 / dh as f32;
+        for y in 0..dh {
+            let fy = ((y as f32 + 0.5) * gy - 0.5).clamp(0.0, (src.h - 1) as f32);
+            let y0 = fy.floor() as i32;
+            let y1 = (y0 + 1).min(src.h - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..dw {
+                let fx = ((x as f32 + 0.5) * gx - 0.5).clamp(0.0, (src.w - 1) as f32);
+                let x0 = fx.floor() as i32;
+                let x1 = (x0 + 1).min(src.w - 1);
+                let tx = fx - x0 as f32;
+                let (mut pb, mut pg, mut pr, mut pa) = (0f32, 0f32, 0f32, 0f32);
+                for (sx, wx) in [(x0, 1.0 - tx), (x1, tx)] {
+                    for (sy, wy) in [(y0, 1.0 - ty), (y1, ty)] {
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let i = (sy * src.w + sx) as usize * 4;
+                        let a = src.px[i + 3] as f32 / 255.0;
+                        pb += src.px[i] as f32 * a * w;
+                        pg += src.px[i + 1] as f32 * a * w;
+                        pr += src.px[i + 2] as f32 * a * w;
+                        pa += a * w;
+                    }
+                }
+                let o = (y * dw + x) as usize * 4;
+                if pa > 0.0 {
+                    out.px[o] = (pb / pa).round().min(255.0) as u8;
+                    out.px[o + 1] = (pg / pa).round().min(255.0) as u8;
+                    out.px[o + 2] = (pr / pa).round().min(255.0) as u8;
+                    out.px[o + 3] = (pa * 255.0).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 文本的抗锯齿覆盖层：每个像素 0..255 表示「这里有多少字」
 #[derive(Clone)]
 pub struct TextBitmap {

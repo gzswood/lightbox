@@ -624,12 +624,17 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
         Some(Act::OpenItems) => {
             // 和面板单击同一套：启动可能被 shell 层同步阻塞（UWP / 提权 / SmartScreen），
             // 全部丢到后台线程，UI 线程立刻收起面板返回。
-            let paths: Vec<String> = items.iter().map(|it| it.path.clone()).collect();
+            // 失败要弹出提示（目标被卸载 / 移走时，只写日志等于毫无反应）。
+            let paths: Vec<(String, String)> = items
+                .iter()
+                .map(|it| (it.path.clone(), it.name.clone()))
+                .collect();
             crate::panel::close();
             std::thread::spawn(move || {
-                for p in paths {
+                for (p, n) in paths {
                     if let Err(e) = crate::shortcut::open(&p) {
                         log::info(&format!("启动失败：{p}（{e}）"));
+                        crate::dialog::tell_launch_error(&n, &e);
                     }
                 }
             });
@@ -698,7 +703,10 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
             let Some(it) = items.first() else { return };
             // 面板没开着就没地方改名（菜单是从面板弹出来的，正常不会走到这儿）
             let Some(panel) = crate::panel::hwnd() else { return };
-            let at = crate::panel::item_rect(&it.file).unwrap_or_default();
+            // 输入框摆在**图标名字**那一行（Windows 桌面的样子），不是压在图标上
+            let at = crate::panel::item_label_rect(&it.file)
+                .or_else(|| crate::panel::item_rect(&it.file))
+                .unwrap_or_default();
             crate::rename::open(
                 crate::rename::Target::Item {
                     box_id: box_id.to_string(),

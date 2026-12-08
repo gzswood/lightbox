@@ -11,7 +11,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, RECT, TRUE};
+use windows::Win32::Foundation::{FreeLibrary, COLORREF, HANDLE, HMODULE, RECT, TRUE};
+use windows::Win32::System::LibraryLoader::{
+    EnumResourceNamesW, FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, GetDIBits, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
@@ -19,8 +23,10 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     FF_DONTCARE, FW_NORMAL, HBITMAP, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    ExtractIconExW, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_SYSICONINDEX, SHIL_JUMBO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, DrawIconEx, GetIconInfo, ICONINFO, LoadImageW, DI_NORMAL, HICON,
@@ -139,7 +145,17 @@ fn extract_from_target(path: &Path, size: i32) -> Option<IconBmp> {
     }
     let wtarget = wide(&target.to_string_lossy());
 
-    // ① 直读 exe 里的图标资源。
+    // ① 自己读 exe 的图标资源。
+    //
+    // `ExtractIconExW` 只返回系统的「大图标」（32×32），程序里要 64 像素时
+    // 只能 DrawIconEx 按最近邻放大 —— 面板上那一片颗粒感就是这么来的。
+    // 现代 exe 的 RT_GROUP_ICON 里普遍带 48 / 64 / 128 / 256 的条目
+    // （大多是 PNG），这里按目标尺寸挑一张不小于它的，再用面积平均缩下去。
+    if let Some(bmp) = icon_from_resources(&target, size) {
+        return Some(bmp);
+    }
+
+    // ② 退回 ExtractIconEx：资源格式没读懂时的兜底。
     //
     // 这里以前用的是 `LoadImageW(LR_LOADFROMFILE)`，可那个 API 只认 `.ico` /
     // `.bmp` 这类**独立图片文件**，对 exe 永远返回 NULL（实测 notepad、explorer
@@ -189,10 +205,223 @@ fn extract_from_target(path: &Path, size: i32) -> Option<IconBmp> {
     }
 }
 
-/// 退回 shell：它给的是 32×32 的图标
+// ─────────────────── 直接读 exe / dll 的图标资源 ───────────────────
+//
+// 为什么不用 ExtractIconEx：它只认系统的「大图标」尺寸（32×32）。程序里要 64px
+// 时只能放大，而 GDI 的默认拉伸是最近邻 —— 先变成一片方块，再缩到 36px，
+// 圆角和描边就全碎了。这里自己走 RT_GROUP_ICON → RT_ICON，按目标尺寸挑条目，
+// 现代程序普遍带着 48/64/128/256 的 PNG，取出来是干净的。
+
+/// 资源类型：单个图标
+const RT_ICON_ID: u16 = 3;
+/// 资源类型：图标组（一张 .ico 里的多个尺寸）
+const RT_GROUP_ICON_ID: u16 = 14;
+
+/// 整数资源 ID → 资源名（MAKEINTRESOURCE）
+fn res_name(id: u16) -> windows::core::PCWSTR {
+    windows::core::PCWSTR(id as usize as *const u16)
+}
+
+/// 从 PE 文件里挑一张不小于 `want` 的图标，缩到 `want`。
+fn icon_from_resources(path: &Path, want: i32) -> Option<IconBmp> {
+    if want <= 0 {
+        return None;
+    }
+    let wpath = wide(&path.to_string_lossy());
+    unsafe {
+        // 按数据文件映射：不执行、不初始化 DLL，只读资源
+        let hmod = LoadLibraryExW(
+            windows::core::PCWSTR(wpath.as_ptr()),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        )
+        .ok()?;
+        let out = read_best_icon(hmod, want);
+        let _ = FreeLibrary(hmod);
+        out
+    }
+}
+
+unsafe fn read_best_icon(hmod: HMODULE, want: i32) -> Option<IconBmp> {
+    let mut ids: Vec<u16> = Vec::new();
+    let _ = EnumResourceNamesW(
+        Some(hmod),
+        res_name(RT_GROUP_ICON_ID),
+        Some(collect_group),
+        &mut ids as *mut _ as isize,
+    );
+    // 一个 exe 可能有多组图标（主图标 + 文档图标）。按 ID 升序优先取第一组：
+    // ID 1 / 100 / 32512 是主图标的常见写法，文档图标一般排在后面。
+    ids.sort_unstable();
+    ids.into_iter().find_map(|gid| read_group(hmod, gid, want))
+}
+
+/// 枚举 RT_GROUP_ICON 的回调：只收整数 ID（字符串名的图标组极少见）
+unsafe extern "system" fn collect_group(
+    _hmod: HMODULE,
+    _ty: windows::core::PCWSTR,
+    name: windows::core::PCWSTR,
+    lp: isize,
+) -> windows::core::BOOL {
+    let ids = &mut *(lp as *mut Vec<u16>);
+    let v = name.0 as usize;
+    if v >> 16 == 0 {
+        ids.push(v as u16);
+    }
+    windows::core::BOOL(1)
+}
+
+unsafe fn read_group(hmod: HMODULE, gid: u16, want: i32) -> Option<IconBmp> {
+    let dir = res_data(hmod, gid, RT_GROUP_ICON_ID)?;
+    if dir.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([dir[4], dir[5]]) as usize;
+    // 每条 14 字节：宽 高 色数 保留 平面数 位数 字节数 ID（宽 0 表示 256）
+    let mut best: Option<(i32, u16)> = None;
+    for k in 0..count {
+        let e = 6 + k * 14;
+        if dir.len() < e + 14 {
+            break;
+        }
+        let w = if dir[e] == 0 { 256 } else { dir[e] as i32 };
+        let id = u16::from_le_bytes([dir[e + 12], dir[e + 13]]);
+        // 优先「不小于目标尺寸里最小的那张」，没有这么大的再取最大的那张
+        let better = match best {
+            None => true,
+            Some((bw, _)) => {
+                if w >= want {
+                    bw < want || w < bw
+                } else {
+                    bw < want && w > bw
+                }
+            }
+        };
+        if better {
+            best = Some((w, id));
+        }
+    }
+    let (_, id) = best?;
+    let raw = res_data(hmod, id, RT_ICON_ID)?;
+    let bmp = if raw.starts_with(&[0x89, b'P', b'N', b'G']) {
+        decode_png_bytes(raw)?
+    } else {
+        decode_dib_icon(raw)?
+    };
+    let side = bmp.w.max(bmp.h);
+    if side <= 0 {
+        return None;
+    }
+    // 取到的通常比 want 大，按面积平均缩下来；万一只找到小图就双线性放大
+    let dw = ((bmp.w as f32 * want as f32 / side as f32).round() as i32).max(1);
+    let dh = ((bmp.h as f32 * want as f32 / side as f32).round() as i32).max(1);
+    Some(crate::render::resample(&bmp, dw, dh))
+}
+
+/// 取一份资源的原始字节（生命周期跟着已加载的模块，用完前别 FreeLibrary）
+unsafe fn res_data<'a>(hmod: HMODULE, id: u16, ty: u16) -> Option<&'a [u8]> {
+    let hres = FindResourceW(Some(hmod), res_name(id), res_name(ty));
+    if hres.is_invalid() {
+        return None;
+    }
+    let size = SizeofResource(Some(hmod), hres);
+    if size == 0 {
+        return None;
+    }
+    let hglob = LoadResource(Some(hmod), hres).ok()?;
+    let ptr = LockResource(hglob);
+    if ptr.is_null() {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(ptr as *const u8, size as usize))
+}
+
+/// RT_ICON 里的 DIB 格式图标（不带 PNG 压缩的老式条目）。
+///
+/// 结构：BITMAPINFOHEADER + 调色板 + 像素（双倍高度：上半 XOR 图像、下半 AND 掩码）。
+/// 只处理 32/24 位真彩 —— 更老的 8/4 位图标走兜底路径，别在这儿把颜色解错。
+fn decode_dib_icon(raw: &[u8]) -> Option<IconBmp> {
+    if raw.len() < 40 {
+        return None;
+    }
+    let rd32 = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let rd16 = |o: usize| u16::from_le_bytes([raw[o], raw[o + 1]]);
+    let header = rd32(0) as usize;
+    let w = rd32(4) as i32;
+    let h2 = rd32(8) as i32;
+    let bpp = rd16(14) as u32;
+    let compression = rd32(16);
+    if compression != 0 || w <= 0 || h2 <= 0 || (bpp != 32 && bpp != 24) {
+        return None;
+    }
+    let h = h2 / 2;
+    let xor_stride = ((w as usize * bpp as usize + 31) / 32) * 4;
+    let xor_off = header;
+    let mask_stride = ((w as usize + 31) / 32) * 4;
+    let mask_off = xor_off + xor_stride * h as usize;
+    if raw.len() < xor_off + xor_stride * h as usize {
+        return None;
+    }
+    let mut out = IconBmp::empty(w, h);
+    let bytes = (bpp / 8) as usize;
+    for y in 0..h {
+        // DIB 是自下而上存的
+        let row = xor_off + (h as usize - 1 - y as usize) * xor_stride;
+        for x in 0..w {
+            let i = row + x as usize * bytes;
+            let o = (y * w + x) as usize * 4;
+            out.px[o] = raw[i];
+            out.px[o + 1] = raw[i + 1];
+            out.px[o + 2] = raw[i + 2];
+            out.px[o + 3] = if bpp == 32 { raw[i + 3] } else { 255 };
+        }
+    }
+    // 32 位条目有时 alpha 全是 0（老工具导出的），这时用 AND 掩码补透明
+    let any_alpha = out.px.chunks_exact(4).any(|p| p[3] != 0);
+    if !any_alpha {
+        let has_mask = raw.len() >= mask_off + mask_stride * h as usize;
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) as usize * 4;
+                let mut transparent = false;
+                if has_mask {
+                    let row = mask_off + (h as usize - 1 - y as usize) * mask_stride;
+                    let byte = raw[row + x as usize / 8];
+                    transparent = (byte >> (7 - x as usize % 8)) & 1 == 1;
+                }
+                out.px[o + 3] = if transparent { 0 } else { 255 };
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 退回 shell —— 文件夹、`.url`、解析不了目标的快捷方式都走这里。
+///
+/// 系统图像列表分几档（16/32/48/256），`SHIL_JUMBO` 是 256×256 那一档，
+/// 文件夹和常见文档类型的图标在里面都是高清的；拿不到再退到 `SHGetFileInfo`
+/// 的 32×32，并且**先画成 32 再平滑放大**（原来直接让 DrawIconEx 拉大到 64，
+/// 是最近邻，块状很明显）。
 fn extract_from_shell(path: &Path, size: i32) -> Option<IconBmp> {
     unsafe {
         let wpath = wide(&path.to_string_lossy());
+        let mut info = SHFILEINFOW::default();
+        let r = SHGetFileInfoW(
+            windows::core::PCWSTR(wpath.as_ptr()),
+            Default::default(),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        );
+        if r != 0 {
+            if let Some(bmp) = jumbo_icon(info.iIcon) {
+                let dw = ((bmp.w as f32 * size as f32 / bmp.w.max(bmp.h) as f32).round() as i32).max(1);
+                let dh = ((bmp.h as f32 * size as f32 / bmp.w.max(bmp.h) as f32).round() as i32).max(1);
+                return Some(crate::render::resample(&bmp, dw, dh));
+            }
+        }
+
+        // 兜底：32×32 的大图标，按原尺寸画出来再平滑放大
         let mut info = SHFILEINFOW::default();
         let r = SHGetFileInfoW(
             windows::core::PCWSTR(wpath.as_ptr()),
@@ -205,10 +434,21 @@ fn extract_from_shell(path: &Path, size: i32) -> Option<IconBmp> {
             return None;
         }
         let hicon = info.hIcon;
-        let out = render_icon(hicon, size);
+        let native = render_icon(hicon, 32);
         let _ = DestroyIcon(hicon);
-        out
+        let bmp = native?;
+        Some(crate::render::resample(&bmp, size.max(1), size.max(1)))
     }
+}
+
+/// 系统「超大图标」（256×256）那一档里取一枚
+unsafe fn jumbo_icon(index: i32) -> Option<IconBmp> {
+    let list: IImageList = SHGetImageList(SHIL_JUMBO as i32).ok()?;
+    // ILD_TRANSPARENT：按图标自带的 alpha 取
+    let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
+    let bmp = render_icon(hicon, 256);
+    let _ = DestroyIcon(hicon);
+    bmp
 }
 
 /// 把 HICON 画进 32 位 DIB 并取出像素；alpha 不可用时用 AND 掩码补

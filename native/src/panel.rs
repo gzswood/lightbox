@@ -383,6 +383,25 @@ fn cell_origin(idx: usize, cols: usize) -> (i32, i32) {
     )
 }
 
+/// 某个图标的**名字那一行**在屏幕上的位置（图标名改名的输入框就摆这儿）。
+///
+/// 只取名字占的那一行：左右各留 4px（格子左右各 4px 的空白），高度就是一行
+/// 名字的行高。改名窗按这个矩形的中心定位，输入框正好落在图标下面、名字的位置上，
+/// 和 Windows 桌面上重命名图标的样子一致。
+pub fn item_label_rect(file: &str) -> Option<RECT> {
+    let s = state().lock().unwrap();
+    let (i, _) = s.items.iter().enumerate().find(|(_, it)| it.file == file)?;
+    let (cx, cy) = cell_origin(i, s.cols);
+    let inset = px(4.0);
+    let top = cy + px(D_CELL_PAD) + icon_size() + px(D_CELL_GAP);
+    Some(RECT {
+        left: s.origin.x + cx + inset,
+        top: s.origin.y + top,
+        right: s.origin.x + cx + cell_w() - inset,
+        bottom: s.origin.y + top + px(D_LABEL_LINE),
+    })
+}
+
 /// 点到了第几个图标
 fn item_at(x: i32, y: i32) -> Option<usize> {
     let s = state().lock().unwrap();
@@ -1211,11 +1230,13 @@ fn launch_item(idx: usize) {
     let s = state().lock().unwrap();
     let Some(it) = s.items.get(idx) else { return };
     let path = it.path.clone();
+    let name = it.name.clone();
     drop(s);
 
     // 文件本身都不在了就先收手，面板留着，让用户能改/删这个图标
     if !std::path::Path::new(&path).exists() {
         log::info(&format!("启动失败：{path}（文件已不存在）"));
+        crate::dialog::tell_launch_error(&name, "文件已不存在");
         return;
     }
 
@@ -1231,12 +1252,18 @@ fn launch_item(idx: usize) {
     // 面板本身就是分层窗口 + topmost，主线程一停，重绘、看门狗、光标都跟着停，
     // 用户的体感比普通窗口卡一下更明显。挪到后台线程后，UI 线程立刻返回。
     //
-    // 失败在原来也只是写日志（不弹窗），异步化不损失任何提示。
+    // 失败在原来也是写日志（不弹窗），异步化不损失任何提示。
+    // 现在失败要**说出来**：目标程序被卸载 / 移走后 `ShellExecute` 只会
+    // 返回一个错误码，不提示就等于「点了一下什么都没发生」。提示框跑在
+    // 后台线程上（MessageBox 自带模态循环），不会卡住 UI 线程。
     close();
 
     std::thread::spawn(move || match crate::shortcut::open(&path) {
         Ok(()) => {}
-        Err(e) => log::info(&format!("启动失败：{path}（{e}）")),
+        Err(e) => {
+            log::info(&format!("启动失败：{path}（{e}）"));
+            crate::dialog::tell_launch_error(&name, &e);
+        }
     });
 }
 
@@ -1784,19 +1811,9 @@ fn fit(src: &IconBmp, size: i32) -> IconBmp {
     let scale = size as f32 / src.w.max(src.h) as f32;
     let dw = ((src.w as f32 * scale).round() as i32).max(1);
     let dh = ((src.h as f32 * scale).round() as i32).max(1);
-    let mut out = IconBmp::empty(dw, dh);
-    for y in 0..dh {
-        for x in 0..dw {
-            let sx = ((x as f32 + 0.5) * src.w as f32 / dw as f32 - 0.5)
-                .clamp(0.0, (src.w - 1) as f32) as i32;
-            let sy = ((y as f32 + 0.5) * src.h as f32 / dh as f32 - 0.5)
-                .clamp(0.0, (src.h - 1) as f32) as i32;
-            let i = (sy * src.w + sx) as usize * 4;
-            let o = (y * dw + x) as usize * 4;
-            out.px[o..o + 4].copy_from_slice(&src.px[i..i + 4]);
-        }
-    }
-    out
+    // 面积平均缩放：64px 的原图缩到 36px（125% 下 45px）时，圆角和细线才不会
+    // 被点采样啃成锯齿
+    crate::render::resample(src, dw, dh)
 }
 
 /// 面板窗口句柄（右键菜单里开改名窗要拿它当 owner）
