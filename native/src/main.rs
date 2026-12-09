@@ -27,6 +27,7 @@ mod picker;
 mod rename;
 mod render;
 mod settings;
+mod sha256;
 mod shortcut;
 mod taskbar;
 mod theme;
@@ -116,6 +117,36 @@ fn main() {
         }
         return;
     }
+    // `--fetch-update`：把安装包下载到内存里校验一遍（不落盘、不安装），
+    // 用来判断「更新失败」卡在哪一步
+    if args.iter().any(|a| a == "--fetch-update") {
+        match updater::probe_download() {
+            Ok(t) => println!("{t}"),
+            Err(e) => println!("下载安装包失败：{e}"),
+        }
+        return;
+    }
+    // `--apply-update <旧exe> <新文件> <旧PID>`：更新助手。
+    //
+    // 这是主程序的一份临时副本（在 %TEMP% 里跑），只做「等旧进程退出 → 改名 →
+    // 覆盖 → 启动新版」。必须在单实例判断之前返回：旧实例这时可能还没退干净，
+    // 抢它的互斥体会让助手自己先退出。
+    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+        let target = args.get(pos + 1).cloned().unwrap_or_default();
+        let new_file = args.get(pos + 2).cloned().unwrap_or_default();
+        let pid = args
+            .get(pos + 3)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if target.is_empty() || new_file.is_empty() {
+            println!("用法：lightbox.exe --apply-update <旧exe> <新文件> <旧PID>");
+            return;
+        }
+        std::process::exit(updater::run_helper(&target, &new_file, pid));
+    }
+    // `--updated`：这是刚被自动更新换上来的新版，第一次启动。
+    // 只做清理（删 lightbox.old.exe 等），之后照常启动。
+    let just_updated = args.iter().any(|a| a == "--updated");
 
     // per-monitor aware：所有坐标都是物理像素，多屏各屏缩放不同也不会错位
     unsafe {
@@ -167,6 +198,22 @@ fn main() {
         return;
     }
     bar::refresh();
+
+    // 刚被自动更新换上来的新版：眼睛看见长条起来了，才删上一版的
+    // `lightbox.old.exe` —— 新版起不来就把它留着，用户还能手动改回去。
+    // 顺手报一句「已更新到 vX.Y.Z / 文件位置 / 包多大」：不提示的话，
+    // 用户只看到软件重新打开，分不清是更新完成还是还在后台更新。
+    if just_updated {
+        if let Some(note) = updater::cleanup_after_update() {
+            // 稍等一下、在后台线程里弹：`MessageBox` 是模态的，放在 `app::run()`
+            // 之前会把长条冻在那一帧（画面在、但鼠标没反应），看着像卡死。
+            // 等主循环起来再问，用户看到的就是「软件已经好了，顺便告诉我结果」。
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                dialog::inform("更新完成", &note);
+            });
+        }
+    }
 
     // 后台检查更新：每天一次，查到新版本只在设置页点个红点
     updater::start();

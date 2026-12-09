@@ -82,8 +82,8 @@ const D_HEAD_BTN: f32 = 28.0;
 const D_HEAD_PAD_L: f32 = 14.0;
 /// 两个头部按钮之间的缝
 const D_HEAD_BTN_GAP: f32 = 8.0;
-/// 头部「有更新」小牌的宽（设计单位）
-const D_UPD_BTN_W: f32 = 56.0;
+/// 头部「更新」小牌的宽（设计单位）。两个字 + 左右各约 13 的留白
+const D_UPD_BTN_W: f32 = 46.0;
 /// 格子里图标上面的留白
 const D_CELL_PAD: f32 = 6.0;
 /// 图标和名字之间的缝
@@ -181,12 +181,12 @@ enum HeadHit {
     More,
     /// 「✕」：关掉面板
     Close,
-    /// 「有更新」提示（只在后台检查到新版本时出现）
+    /// 「更新」：点了直接开始后台更新（只在后台检查到新版本时出现）
     Update,
 }
 
 /// 右侧两个方按钮（更多 / 关闭）。
-/// 单独抽出来：「有更新」小牌要挨着「⋯」排，但不能反过来调 head_hits。
+/// 单独抽出来：「更新」小牌要挨着「⋯」排，但不能反过来调 head_hits。
 fn right_buttons(w: i32) -> (RECT, RECT) {
     let btn_y = (head_h() - head_btn()) / 2;
     let close = RECT {
@@ -204,7 +204,7 @@ fn right_buttons(w: i32) -> (RECT, RECT) {
     (more, close)
 }
 
-/// 「有更新」小牌：紧挨「⋯」左边。没有新版本时它不存在，
+/// 「更新」小牌：紧挨「⋯」左边。没有新版本时它不存在，
 /// 标题也就不用给它让位置。
 fn update_hit(w: i32) -> Option<RECT> {
     if !crate::updater::has_update() {
@@ -928,8 +928,9 @@ fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
                 // 「⋯」上不放粘贴 —— 粘进盒子走空白右键
                 crate::menu::panel_header_menu(&id, false);
             }
-            // 「有更新」只负责把人带到「关于」页，说明和下载入口都在那儿
-            HeadHit::Update => crate::settings::open_about(),
+            // 「更新」：直接开始后台更新（等同于关于页的「立即更新」），
+            // 不跳设置页 —— 下载和替换都在后台，完事自己重启
+            HeadHit::Update => crate::settings::update_from_badge(),
             HeadHit::Title => {
                 // 就地改名：弹一个带真 EDIT 的小窗（分层窗口里放不了输入框，
                 // 而且真控件才支持中文输入法）
@@ -1593,7 +1594,7 @@ fn draw_head(
         }
     }
 
-    // 「有更新」：蓝底白字小牌，紧挨「⋯」左边。
+    // 「更新」：蓝底白字小牌，紧挨「⋯」左边。
     // 底色写死不用主题色 —— 面板底色可能很深，主题强调色配白字会看不清。
     if let Some(ur) = update_hit(w) {
         let bw = ur.right - ur.left;
@@ -1604,7 +1605,7 @@ fn draw_head(
             (47, 111, 235)
         };
         canvas.fill_round_rect(ur.left, ur.top, bw, bh, 6.0 * scale(), base, 255);
-        if let Some(txt) = crate::render::text("有更新", px(10.0), true) {
+        if let Some(txt) = crate::render::text("更新", px(10.0), true) {
             let (ix, iy, iw, ih) =
                 ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
             // 这块是实心蓝底，直出要按蓝底算，不然白字边缘会发灰
@@ -1616,7 +1617,7 @@ fn draw_head(
                 canvas,
                 ur.left + bw / 2 - (ix + iw / 2),
                 ur.top + bh / 2 - (iy + ih / 2),
-                "有更新",
+                "更新",
                 px(10.0),
                 true,
                 (255, 255, 255),

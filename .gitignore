@@ -46,3 +46,6 @@ tmp_*.bin
 # 代码里 `include_bytes!` 用到的图标在 native/assets/，不受影响
 assets/
 generated-images/
+
+# 自动更新自测用的本地清单目录（tools/update-test-server.sh 生成）
+.update-test/

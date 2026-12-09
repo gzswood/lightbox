@@ -2,12 +2,12 @@
 //!
 //! 两个坑都出在「直接调 `MessageBoxW`」上，散在各处写就一定会翻车：
 //!
-//! 1. **必须压在置顶面板之上**。面板（任务栏模式下还有长条）是
-//!    `WS_EX_TOPMOST` 的分层窗口；`MessageBoxW` 的 owner 传 `None` 时对话框
-//!    没有归属，在 z 序里属于普通窗口那一档，一开面板就被盖住 —— 用户只能
-//!    看到露在外面的一条白边。显式给 owner 就好：owned window 永远画在
-//!    owner 之上，owner 置顶它也置顶。设置页不是置顶窗，那条路要额外把面板
-//!    临时降一档，否则弹窗照样被面板压住。
+//! 1. **必须压在置顶窗口之上**。面板、任务栏模式下的长条都是 `WS_EX_TOPMOST`
+//!    的分层窗口，而 `MessageBoxW` 默认造出来的是普通窗口 —— 一开面板就被盖住，
+//!    用户只能看到露在外面的一条白边。所以所有弹窗一律带 `MB_TOPMOST`：
+//!    先定层级，再靠 owner 定「归谁管」（模态范围、居中位置）。
+//!    以前是靠 owner 继承置顶 + 临时把面板降一档，那套在「设置页置顶」时仍然
+//!    会漏（对话框归长条所有，比后激活的设置页低）；`MB_TOPMOST` 一步到位。
 //!
 //! 2. **一次只允许一个**。MessageBox 的模态只禁用它自己的 owner，用户换个
 //!    入口（长条右键 / 面板右键 / 设置页按钮）还能再叠一个，连点能叠出四五个。
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, MessageBoxW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDOK,
-    MB_ICONWARNING, MB_OK, MB_OKCANCEL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    GetWindowLongPtrW, MessageBoxW, GWL_EXSTYLE, IDOK, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_OKCANCEL, MB_TOPMOST, WS_EX_TOPMOST,
 };
 
 /// 已经有一个系统弹窗开着
@@ -80,41 +80,19 @@ fn is_topmost(h: HWND) -> bool {
     unsafe { (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0 }
 }
 
-/// 面板是不是置顶窗。置顶的面板会盖住非置顶的 owner（设置页）弹出来的对话框，
-/// 这种情况得先把面板降一档，弹窗关了再抬回去。
-fn panel_covers(owner: Option<HWND>) -> bool {
-    let Some(p) = crate::panel::hwnd() else { return false };
-    if !is_topmost(p) {
-        return false;
-    }
-    // owner 本身就是置顶窗（面板 / 长条）时不用降：owned window 跟着它一起置顶
-    !owner.map(is_topmost).unwrap_or(false)
-}
-
-fn lower(h: HWND) {
+/// 只报「事情办成了」的告知框：一个「确定」，信息图标。
+///
+/// **不挂 owner**（居中在屏幕中央，而不是贴在某条长条上），也不进
+/// `pick_owner` 那套优先级 —— 自动更新完成时窗口刚建好、用户还没动过鼠标，
+/// 这时候弹在屏幕中间最像「系统给了个结果」，而不是某个窗口的附属动作。
+pub fn inform(title: &str, msg: &str) {
+    let Some(_guard) = acquire() else { return };
     unsafe {
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
-fn raise(h: HWND) {
-    unsafe {
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        MessageBoxW(
+            None,
+            &windows::core::HSTRING::from(msg),
+            &windows::core::HSTRING::from(title),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
         );
     }
 }
@@ -123,24 +101,13 @@ fn raise(h: HWND) {
 pub fn tell(owner: Option<HWND>, msg: &str) {
     let Some(_guard) = acquire() else { return };
     let owner = pick_owner(owner);
-    let panel = crate::panel::hwnd();
-    let lowered = match (panel, panel_covers(owner)) {
-        (Some(p), true) => {
-            lower(p);
-            true
-        }
-        _ => false,
-    };
     unsafe {
         MessageBoxW(
             owner,
             &windows::core::HSTRING::from(msg),
             &windows::core::HSTRING::from("LightBox"),
-            MB_OK | MB_ICONWARNING,
+            MB_OK | MB_ICONWARNING | MB_TOPMOST,
         );
-    }
-    if let (Some(p), true) = (panel, lowered) {
-        raise(p);
     }
 }
 
@@ -167,26 +134,14 @@ pub fn tell_launch_error(name: &str, err: &str) {
 pub fn ask(owner: Option<HWND>, msg: &str) -> bool {
     let Some(_guard) = acquire() else { return false };
     let owner = pick_owner(owner);
-    let panel = crate::panel::hwnd();
-    let lowered = match (panel, panel_covers(owner)) {
-        (Some(p), true) => {
-            lower(p);
-            true
-        }
-        _ => false,
-    };
-    let ok = unsafe {
+    unsafe {
         MessageBoxW(
             owner,
             &windows::core::HSTRING::from(msg),
             &windows::core::HSTRING::from("LightBox"),
-            MB_OKCANCEL | MB_ICONWARNING,
+            MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST,
         ) == IDOK
-    };
-    if let (Some(p), true) = (panel, lowered) {
-        raise(p);
     }
-    ok
 }
 
 /// 同一个动作在 `window` 内只放行一次。

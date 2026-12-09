@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON,
     WM_SETTEXT,
     WM_SYSCOMMAND, WM_TIMER, SC_CLOSE,
-    WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST,
+    WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
 };
 
@@ -259,6 +259,8 @@ enum Hit {
     OpenDir,
     CheckUpdate,
     Download,
+    /// 状态行右端「手动下载」：自动更新走不通时，自己下 exe 覆盖
+    ManualDownload,
     /// 关于页的开源链接：点一下用系统浏览器打开
     OpenLink,
     /// 关于页底部那枚收纳盒：点一下吐出 / 收回彩色字母
@@ -477,7 +479,7 @@ pub fn open(box_id: Option<&str>) {
 }
 
 /// 打开（或唤起）设置窗口并停在「关于」页。
-/// 面板标题栏的「有更新」小牌和托盘「检查更新…」都走这里：
+/// 托盘「检查更新…」和面板标题栏的「更新」小牌（清单只能手动下载时）都走这里：
 /// 版本状态、更新说明、下载入口集中在一处，不再弹结果框。
 pub fn open_about() {
     open_inner(None, Tab::About);
@@ -614,6 +616,13 @@ pub fn close() {
 /// 设置窗口开着吗
 pub fn is_open() -> bool {
     state().lock().unwrap().hwnd.is_some()
+}
+
+/// 设置窗口句柄（没开着就是 `None`）。
+///
+/// 更新确认框 / 失败框拿它当 owner：对话框跟着设置页居中，也不会盖到别处去。
+pub fn hwnd() -> Option<HWND> {
+    state().lock().unwrap().hwnd
 }
 
 /// 临时加深 / 恢复设置页底色（取色器弹出时用）
@@ -1096,6 +1105,18 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
                     },
                 ));
             }
+            // 状态行右端的「手动下载」：自动更新走不通时的退路
+            if manual_link_on(has_update) {
+                hits.push((
+                    Hit::ManualDownload,
+                    RECT {
+                        left: cr - r(72.0),
+                        top: r(DABOUT_ROW2_Y),
+                        right: cr,
+                        bottom: r(DABOUT_ROW2_Y) + r(34.0),
+                    },
+                ));
+            }
             // 底部那枚收纳盒：离内容区下沿留出 `DLOGO_LIFT`（悬停光晕要露全）、水平居中。
             // 有更新说明时整块让位 —— 说明框正好压在这块地方。
             if !has_update {
@@ -1182,6 +1203,12 @@ fn clickable(h: Hit) -> bool {
         Hit::BoxDown(i) => i + 1 < count,
         // 空盒子没有图标可放回桌面，按钮置灰（点下去也不会有任何反应）
         Hit::BoxDissolve(i) => ids.get(i).is_some_and(|id| config::count_items(id) > 0),
+        // 更新进行中：检查更新没意义，更新按钮在校验/换文件阶段也不能再点
+        Hit::CheckUpdate => !crate::updater::is_working(),
+        Hit::Download => !matches!(
+            crate::updater::phase(),
+            crate::updater::Phase::Verifying | crate::updater::Phase::Applying
+        ),
         _ => true,
     }
 }
@@ -1414,6 +1441,13 @@ fn y_of(lp: LPARAM) -> i32 {
 const WIN_STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
+/// 设置窗口的扩展样式：**不置顶**。
+///
+/// 早先是 `WS_EX_TOPMOST`，结果点「立即更新」弹出来的确认框（owner 是长条，
+/// 不是置顶窗）被设置页整块盖住，用户以为按钮没反应。设置页是普通的工具窗，
+/// 跟着用户点谁走就行；提示框那边靠 `MB_TOPMOST` 保证压在最前。
+const WIN_EX: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0);
+
 /// 窗口本体（含系统标题栏和边框）的尺寸。
 ///
 /// 客户区必须正好是 `DW × DH`：所有布局都按客户区算尺寸，差一条标题栏
@@ -1432,7 +1466,7 @@ fn outer_size(scale: f32) -> (i32, i32) {
             &mut rc,
             WIN_STYLE,
             false,
-            WINDOW_EX_STYLE(WS_EX_TOPMOST.0),
+            WIN_EX,
             (96.0 * scale).round() as u32,
         );
     }
@@ -1524,7 +1558,10 @@ fn create_window(scale: f32) -> Result<HWND, String> {
             // 不要 WS_EX_TOOLWINDOW：它会换成细窄的工具窗标题栏，
             // 和普通设置窗口长得不一样。owner 是托盘那个隐藏窗口，
             // 所以照样不会在任务栏 / Alt+Tab 里出现。
-            WS_EX_TOPMOST,
+            //
+            // 也**不要** WS_EX_TOPMOST（见 `WIN_EX` 的注释）：设置页浮在最上面
+            // 会把更新时的确认框 / 失败框盖掉。
+            WIN_EX,
             windows::core::PCWSTR(cls.as_ptr()),
             windows::core::PCWSTR(title.as_ptr()),
             WIN_STYLE,
@@ -2489,8 +2526,9 @@ fn paint_about(
     }
     if has_update {
         if let Some(rect) = hit_rect(lay, Hit::Download) {
-            draw_button(g, c, col, rect, "下载新版", 2, hover == Some(Hit::Download));
+            draw_update_button(g, c, col, rect, hover == Some(Hit::Download));
         }
+        paint_download_progress(g, c, col);
     }
     let (status, accent) = update_status();
     let stx = if has_update {
@@ -2498,7 +2536,12 @@ fn paint_about(
     } else {
         tx
     };
-    let sw = (c.cr - stx).max(r(40.0));
+    let manual = manual_link_on(has_update);
+    let mut sw = (c.cr - stx).max(r(40.0));
+    if manual {
+        // 给右端的「手动下载」让位，长文案自己省略
+        sw = (sw - r(84.0)).max(r(40.0));
+    }
     g.font(r(11.0), false);
     let shown = ui::ellipsize(&status, sw, |s| g.text_w(s));
     g.text(
@@ -2510,6 +2553,23 @@ fn paint_about(
         if accent { col.accent } else { col.muted },
         Align::Left,
     );
+    if manual {
+        if let Some(rect) = hit_rect(lay, Hit::ManualDownload) {
+            g.text(
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                "手动下载",
+                if hover == Some(Hit::ManualDownload) {
+                    theme::mix(col.accent, col.fg, 0.25)
+                } else {
+                    col.accent
+                },
+                Align::Right,
+            );
+        }
+    }
 
     // 有更新时在按钮下方展示清单里的完整信息（滚轮可翻）
     if has_update {
@@ -2729,8 +2789,48 @@ fn paint_update_box(g: &mut Gfx, c: &Ctx, col: &Colors, scroll: usize) {
     }
 }
 
+/// 状态行右端的「手动下载」链接要不要出现。
+///
+/// 有新版、且没处在「校验 / 换文件」那一瞬间时都给这条出路：自动更新可能被
+/// 杀软拦、程序目录不可写，光靠重试永远过不去；这时用户还能像以前一样，
+/// 自己到发行版页面下 exe、退出程序覆盖（就是最早那条升级路径）。
+fn manual_link_on(has_update: bool) -> bool {
+    has_update
+        && !matches!(
+            crate::updater::phase(),
+            crate::updater::Phase::Verifying | crate::updater::Phase::Applying
+        )
+}
+
 /// 检查更新的状态文字（页面内显示，不弹模态框）
 fn update_status() -> (String, bool) {
+    use crate::updater::Phase;
+    // 自动更新进行中：优先显示进度，别让用户以为点了一下没反应
+    match crate::updater::phase() {
+        Phase::Downloading => {
+            let (got, total) = crate::updater::progress();
+            let s = if total > 0 {
+                format!("正在下载 {}%", (got as f64 / total as f64 * 100.0) as i32)
+            } else {
+                "正在下载…".to_string()
+            };
+            return (s, true);
+        }
+        Phase::Verifying => return ("正在校验安装包…".into(), true),
+        Phase::Applying => return ("正在重启软件…".into(), true),
+        Phase::Failed => {
+            // 完整原因在弹框 / 日志里，这里只放第一行（放长文本会被截断成半句）
+            let why = crate::updater::stage_text();
+            let head = why.lines().next().unwrap_or("").trim().to_string();
+            let s = if head.is_empty() {
+                "更新失败，可再试一次".to_string()
+            } else {
+                format!("更新失败：{head}")
+            };
+            return (s, false);
+        }
+        Phase::Idle => {}
+    }
     if crate::updater::is_busy() {
         return ("正在检查…".into(), false);
     }
@@ -2747,6 +2847,55 @@ fn update_status() -> (String, bool) {
         return ("已是最新版本".into(), false);
     }
     ("点「检查更新」联网获取最新版本".into(), false)
+}
+
+/// 关于页第二个按钮：文案跟着自动更新流程走。
+///
+/// - 有新版且清单能自动更新 → 「立即更新」
+/// - 清单只有下载页（老格式） → 仍是「下载新版」，点了开浏览器
+/// - 下载中 → 「取消下载」（点了只停下载，不动已装好的程序）
+fn draw_update_button(g: &mut Gfx, c: &Ctx, col: &Colors, rect: RECT, hot: bool) {
+    use crate::updater::Phase;
+    let (label, kind, enabled) = match crate::updater::phase() {
+        Phase::Downloading => ("取消下载", 1, true),
+        Phase::Verifying | Phase::Applying => ("正在更新…", 0, false),
+        _ => (
+            if crate::updater::updatable() {
+                "立即更新"
+            } else {
+                "下载新版"
+            },
+            2,
+            true,
+        ),
+    };
+    draw_button(g, c, col, rect, label, kind, hot && enabled);
+}
+
+/// 下载进度条：贴在两个按钮下面那条 12px 的空档里（按钮底 274，说明框顶 286）。
+///
+/// 只有下载阶段才画 —— 校验和换文件都是一瞬间的事，画根不会动的条只会闪。
+fn paint_download_progress(g: &mut Gfx, c: &Ctx, col: &Colors) {
+    if crate::updater::phase() != crate::updater::Phase::Downloading {
+        return;
+    }
+    let (got, total) = crate::updater::progress();
+    if total == 0 {
+        return;
+    }
+    let x = c.cx;
+    let w = c.cr - c.cx;
+    if w <= 0 {
+        return;
+    }
+    let y = c.r(DABOUT_ROW2_Y) + c.r(34.0) + c.r(4.0);
+    let h = c.r(3.0).max(1);
+    g.fill_round_aa(x, y, w, h, h / 2, theme::mix(col.bg, col.fg, 0.10));
+    let p = (got as f64 / total as f64).clamp(0.0, 1.0);
+    let fill = ((w as f64) * p).round() as i32;
+    if fill >= h {
+        g.fill_round_aa(x, y, fill, h, h / 2, col.accent);
+    }
 }
 
 /// 一行开关：左边标题，右边开关
@@ -3286,7 +3435,8 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             let _ = desktop::shell_open(&dir.to_string_lossy());
         }
         Hit::CheckUpdate => crate::updater::check(false),
-        Hit::Download => open_download_page(),
+        Hit::Download => on_update_click(),
+        Hit::ManualDownload => open_download_page(),
         Hit::OpenLink => {
             // 点链接直接用系统浏览器打开仓库
             let _ = desktop::shell_open(ABOUT_ROWS[0].1);
@@ -3729,6 +3879,58 @@ fn pick_icon(i: usize) {
         b.icon = Some(url);
     }
     repaint();
+}
+
+/// 面板标题栏的「更新」小牌：点了直接开始后台更新，不跳设置页。
+///
+/// 和关于页那颗按钮共用 `begin_update()`（含一次确认），区别只有一点：
+/// 正在下载时**什么都不做** —— 那颗按钮那时是「取消下载」，小牌要是也照办，
+/// 用户想「再点一下催催」就把下载取消了。
+pub fn update_from_badge() {
+    use crate::updater::Phase;
+    if !matches!(crate::updater::phase(), Phase::Idle | Phase::Failed) {
+        return;
+    }
+    begin_update();
+}
+
+/// 关于页「下载新版 / 立即更新 / 取消下载」那个按钮。
+///
+/// 三种行为：取消下载、走自动更新（先确认）、退回打开下载页。
+fn on_update_click() {
+    use crate::updater::Phase;
+    match crate::updater::phase() {
+        Phase::Downloading => {
+            crate::updater::cancel_update();
+            repaint();
+            return;
+        }
+        // 校验 / 换文件期间按钮本来就是灰的，双击也不会走到这儿
+        Phase::Verifying | Phase::Applying => return,
+        Phase::Idle | Phase::Failed => {}
+    }
+    begin_update();
+}
+
+/// 走自动更新（先确认一次）。清单只能手动下载时退回打开下载页。
+///
+/// 自动更新会重启软件，所以必须先确认 —— 用户可能刚改了一半设置。
+fn begin_update() {
+    if !crate::updater::updatable() {
+        open_download_page();
+        return;
+    }
+    let man = crate::updater::latest_manifest();
+    let mut msg = String::from("现在下载并安装新版本？\n\n");
+    msg.push_str("· 下载完成后会自动重启 LightBox\n");
+    msg.push_str("· 盒子、图标与全部设置都会保留\n");
+    let size = man.as_ref().map(|m| m.size).unwrap_or(0);
+    if size > 0 {
+        msg.push_str(&format!("· 安装包约 {:.1} MB\n", size as f64 / 1048576.0));
+    }
+    if crate::dialog::ask(hwnd(), &msg) {
+        crate::updater::start_update();
+    }
 }
 
 fn open_download_page() {

@@ -361,6 +361,33 @@ pub fn run() {
     log::info("主循环退出");
 }
 
+/// 自动更新要「立刻退出」时用的收尾：只还外壳资源，不碰窗口。
+///
+/// 更新流程跑在后台线程里，退出只能是 `std::process::exit(0)` —— 那东西
+/// **不跑任何析构**，于是 `Tray` 的 `Drop`（`NIM_DELETE`）和预留带撤销全被跳过，
+/// 结果就是：新版本起来了，托盘里还挂着旧进程的图标，鼠标扫过才消失。
+///
+/// 不能直接改成调 [`shutdown`]：`DestroyWindow` 必须由建窗的那个线程调，
+/// `PostQuitMessage` 也只在调用线程的消息队列里生效，从后台线程调都是空转。
+/// 所以这里只做「跨线程安全」的那两件事，窗口留给进程退出时由系统回收。
+pub fn release_shell() {
+    app().running.store(false, Ordering::Relaxed);
+    // 预留带先还给系统，否则屏幕底下会缺一条
+    crate::appbar::release();
+    // `take()` 会把 Tray 移出来 drop 掉，NIM_DELETE 就在 Drop 里。
+    // 用 try_lock 而不是 lock：这条路径的最后一步是 `process::exit`，
+    // 万一主线程正好攥着这把锁，死等就把更新卡在这儿了 ——
+    // 宁可漏删一次图标（鼠标划过 Explorer 也会清），也不能卡住退出。
+    for _ in 0..6 {
+        if let Ok(mut slot) = app().tray.try_lock() {
+            let _ = slot.take();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    log::info("退出前没拿到托盘锁，图标留给资源管理器清理");
+}
+
 /// 退出时收拾干净（托盘图标、窗口）
 pub fn shutdown() {
     app().running.store(false, Ordering::Relaxed);
