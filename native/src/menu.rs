@@ -622,6 +622,17 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
     let picked = popup(&menu);
     match picked {
         Some(Act::OpenItems) => {
+            // 一次开一堆程序要先问一句：机器不够快时这一下就把 CPU / 内存
+            // 顶满了（尤其是会自己弹浏览器、更新检查的那些），而图标上右键
+            // 本来就容易点错行。单个打开不打扰。
+            if n > 1
+                && !confirm(&format!(
+                    "一次打开这 {n} 个程序？\n\n同时启动多个程序会占用大量内存和 CPU，\
+                     机器慢的话可能卡上一阵子。\n\n确定全部打开吗？"
+                ))
+            {
+                return;
+            }
             // 和面板单击同一套：启动可能被 shell 层同步阻塞（UWP / 提权 / SmartScreen），
             // 全部丢到后台线程，UI 线程立刻收起面板返回。
             // 失败要弹出提示（目标被卸载 / 移走时，只写日志等于毫无反应）。
@@ -655,6 +666,19 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
             }
         }
         Some(Act::RestoreToDesktop) => {
+            // 先问一句再动手。菜单是右键弹出来的，选错一行图标就没了 ——
+            // 放回桌面虽然还能再拖回来，但也是把用户正看着的东西挪走了。
+            let msg = if n == 1 {
+                format!(
+                    "把「{}」放回桌面？\n\n图标会从盒子里移出、重新摆到桌面上。",
+                    items[0].name
+                )
+            } else {
+                format!("把这 {n} 个图标放回桌面？\n\n它们都会从盒子里移出、重新摆到桌面上。")
+            };
+            if !confirm(&msg) {
+                return;
+            }
             let Some(id) = items.iter().find_map(|it| find_box_id(&it.path)) else {
                 return;
             };
@@ -670,6 +694,23 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
             log::info(&format!("已放回 {done} 个图标到桌面"));
         }
         Some(Act::RemoveFromBox) => {
+            // 这一项是**真删**（删掉盒子里的快捷方式，程序本身不动），
+            // 误点一下就得重新去桌面/开始菜单找回来，所以必须确认。
+            let msg = if n == 1 {
+                format!(
+                    "把「{}」从盒子里移除？\n\n只会删掉盒子里的这个快捷方式：桌面不会再出现它，\
+                     程序本身不受影响。\n这个操作无法撤销。",
+                    items[0].name
+                )
+            } else {
+                format!(
+                    "把这 {n} 个图标从盒子里移除？\n\n只会删掉盒子里的这些快捷方式：桌面不会再出现它们，\
+                     程序本身不受影响。\n这个操作无法撤销。"
+                )
+            };
+            if !confirm(&msg) {
+                return;
+            }
             let Some(id) = items.iter().find_map(|it| find_box_id(&it.path)) else {
                 return;
             };
