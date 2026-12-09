@@ -308,6 +308,18 @@ struct BarState {
     /// 恢复分两级：先按 v1.0.8 的老办法重挂一次（副作用就是外壳重建子窗口的
     /// 重定向表面），5 秒后还不行才退回顶层贴条。健康了就清掉，下次还能再修。
     reattach_tried: bool,
+    /// 顶层贴条被任务栏反复压到后面的次数。
+    ///
+    /// 贴条和任务栏都是置顶窗口，鼠标每点一下任务栏，外壳就把任务栏抬到贴条
+    /// 前面 —— 贴条整条被盖住，看门狗抬回来，用户看到的就是「点任务栏主界面
+    /// 闪一下」。正常做法是嵌回任务栏（父子关系下任务栏永远压不到它），所以
+    /// 这里累积到几次就申请一次重嵌。
+    taskbar_wars: u32,
+    /// 申请「改回嵌入任务栏」的标记，由看门狗的下一拍消费。
+    want_repin: bool,
+    /// 上一次真正动手重嵌的时刻（毫秒）。失败也隔 2 分钟再试，
+    /// 免得在「嵌进去就画不出来」的机器上每几秒重建一次，比闪烁还糟。
+    repin_at: u64,
     /// 显示变化后的「重建阶梯」走到第几级（0 = 没在修）。
     ///
     /// 远程桌面断开重连之后，长条会变成「能点、屏幕上看不见」的空壳。
@@ -391,6 +403,9 @@ fn state() -> &'static Mutex<BarState> {
             pin_detached: false,
             force_float: false,
             reattach_tried: false,
+            taskbar_wars: 0,
+            want_repin: false,
+            repin_at: 0,
             heal_stage: 0,
             heal_at: 0,
             was_lost: false,
@@ -1185,32 +1200,84 @@ fn is_topmost(hwnd: HWND) -> bool {
 /// 一抖就抬 z-order，屏幕上就是「闪一下」—— 用户测出来的就是「鼠标从桌面移到
 /// 任务栏其他程序图标，主界面必定闪一下」。真被盖住时 600ms 内照样会抬回来。
 fn raise_if_covered(hwnd: HWND, cover: Option<HWND>) {
-    let (first, due, name) = {
+    // 压在头上的是**任务栏本身**（或它的子窗口）时不能等：这一种没有任何歧义
+    // —— 整条长条都在任务栏后面，屏幕上就是空的，用户看到的就是「闪一下」。
+    // 而且它必定是「贴条（`force_float`）和置顶的任务栏平级抢 z-order」造成的：
+    // 鼠标每点一下任务栏，外壳就把任务栏抬上来一次。所以这里当拍就抬回去
+    // （不走去抖、不吃 2 秒冷却），同时攒次数，够数就申请嵌回任务栏。
+    let by_taskbar = matches!(cover, Some(c) if is_taskbar_window(c));
+    let (first, due, name, wars, fast) = {
         let mut s = state().lock().unwrap();
+        // 「当拍就抬」只对**贴条**（`force_float`）成立：那条路和置顶的任务栏
+        // 平级，任务栏一点就能压上来，没有歧义。正常的嵌入/层级关系下要是被
+        // 任务栏盖住，仍按原来的去抖 + 冷却办，别去和它抢。
+        let fast = by_taskbar && (s.force_float || crate::taskbar::is_win11());
         let first = !s.was_covered;
         s.was_covered = true;
         s.cover_ticks = s.cover_ticks.saturating_add(1);
         let now = unsafe { GetTickCount64() };
-        let due = s.cover_ticks >= 3 && now.saturating_sub(s.raise_at) >= 2_000;
-        if due {
+        let due = if fast {
             s.raise_at = now;
             s.cover_ticks = 0;
-        }
+            s.taskbar_wars = s.taskbar_wars.saturating_add(1);
+            if s.taskbar_wars >= 3 {
+                s.want_repin = true;
+            }
+            true
+        } else {
+            let due = s.cover_ticks >= 3 && now.saturating_sub(s.raise_at) >= 2_000;
+            if due {
+                s.raise_at = now;
+                s.cover_ticks = 0;
+            }
+            due
+        };
         let name = cover
             .map(|h| format!("{:?}（{}）", h, class_of(h)))
             .unwrap_or_else(|| "层级掉了".to_string());
-        (first, due, name)
+        (first, due, name, s.taskbar_wars, fast)
     };
     if first {
         log::info(&format!(
-            "看门狗：长条被压住（topmost={} 遮挡者={}），600ms 后抬到置顶带最前",
+            "看门狗：长条被压住（topmost={} 遮挡者={}），{}",
             is_topmost(hwnd),
-            name
+            name,
+            if fast {
+                "是任务栏，立刻抬回最前".to_string()
+            } else {
+                "600ms 后抬到置顶带最前".to_string()
+            }
         ));
     }
     if due {
+        if fast && wars == 3 {
+            log::info("看门狗：任务栏反复把长条压到后面（贴条和置顶任务栏平级抢层级），准备嵌回任务栏");
+        }
         raise_topmost_front(hwnd);
     }
+}
+
+/// 取一次「改回嵌入任务栏」的申请。真正动手要等冷却过去。
+///
+/// 只在**任务栏反复把长条压到后面**时才会被申请（见 `raise_if_covered`）。
+/// 冷却 2 分钟：万一这台机器「嵌进任务栏 = 画不出来」，失败后退回贴条，
+/// 不会每几秒重建一次窗口（那比闪烁更难看）。
+fn take_repin_request() -> bool {
+    let now = unsafe { GetTickCount64() };
+    let mut s = state().lock().unwrap();
+    if !s.want_repin {
+        return false;
+    }
+    if now.saturating_sub(s.repin_at) < 120_000 {
+        return false;
+    }
+    s.want_repin = false;
+    s.repin_at = now;
+    s.taskbar_wars = 0;
+    s.force_float = false;
+    s.reattach_tried = false;
+    s.layout_sig.clear();
+    true
 }
 
 /// 这一 tick 没被压住：把去抖计数清掉。
@@ -1342,6 +1409,13 @@ fn watchdog(hwnd: HWND) {
         //    任务栏，owner 在 z 序上紧邻在它前面是正常结构，不是遮挡（详见
         //    `who_covers` 的注释）。用 z-order 判会让鼠标每次跟任务栏互动都误报一次，
         //    抬 z-order 就闪一下。
+        // 先处理「嵌回任务栏」的申请：贴条和置顶的任务栏是平级窗口，鼠标点
+        // 一下任务栏它就被压下去一次（用户看到的就是闪一下）。嵌回任务栏之后
+        // 是父子关系，任务栏怎么点都压不到自己，才是干净的状态。
+        if take_repin_request() {
+            log::info("看门狗：改回嵌入任务栏再试一次");
+            layout_and_paint();
+        }
         maintain_pin(hwnd);
         // Win10 的长条是任务栏的**子窗口**，z-order 由任务栏管、也压不到任务栏之上，
         // 「被压住」这条判据只在 Win11 的顶层贴条上成立。
@@ -3143,6 +3217,12 @@ fn finish_heal(hwnd: HWND) {
         rebuild_with_backoff();
         return;
     }
+    // 过渡期里很可能因为「分层内容没合成」临时摘出了任务栏（`force_float`，
+    // 见 `recover_by_float`）。过渡结束必须再给「正常嵌进任务栏」一次机会：
+    // 贴着任务栏的贴条和置顶的任务栏平级，鼠标每点一下任务栏它就要被抬一次，
+    // 屏幕上就是「主界面闪一下」。嵌进去才是父子关系，任务栏怎么点都压不到它。
+    // 真嵌不进去也不怕：看门狗 5 秒后的体检会再退回贴条。
+    state().lock().unwrap().force_float = false;
     // 这一次的重排会真正重新 pin / unpin
     layout_and_paint();
     reassert(hwnd);
