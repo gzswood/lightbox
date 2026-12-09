@@ -32,13 +32,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
     GetCursorPos, GetDesktopWindow,
-    GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
     PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST,
+    GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,    HWND_TOPMOST,
     IDC_ARROW,
     IDC_HAND, MA_NOACTIVATE, SC_MINIMIZE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
@@ -321,6 +320,14 @@ struct BarState {
     heal_at: u64,
     /// 上一次看门狗是不是判定「被盖住 / 被藏起来」（诊断日志只在状态翻转时记一条）
     was_lost: bool,
+    /// 上一次是不是判定「长条被别人压在头上」（同样只用于日志翻转）
+    was_covered: bool,
+    /// 连续几 tick 判定「被压住」。要连续两三次才动手：任务栏在旁边刷新时
+    /// 命中测试偶尔会有一两帧的抖动，一抖就抬 z-order，屏幕上就是一闪。
+    cover_ticks: u32,
+    /// 上一次为了「被压住」抬 z-order 的时刻（毫秒）。抬完给一段冷却，
+    /// 免得和别的置顶窗口（录屏遮罩之类）来回抢，变成持续闪烁。
+    raise_at: u64,
     /// 切屏后的「自愈倒计时」（单位：秒）。切屏瞬间任务栏还在重排，
     /// 当场按过渡态任务栏布局会把长条挂错 / 挪走 / 卡在隐藏态。
     /// 所以只标记这一个计数，让接下来几秒的 tick 每秒强制重排 + 强制显示，
@@ -345,6 +352,10 @@ struct BarState {
     /// 这种「能点、什么都不显示」的空壳。比对屏幕像素和这里记下的颜色，
     /// 是唯一能真正分辨「看不看得见」的办法。
     probe: Vec<(i32, i32, (u8, u8, u8))>,
+    /// 上一次「画没画出来」体检的结论（`ok` / `unknown` / `bad:病因`）。
+    /// 只在结论翻转时记一条日志 —— 每 5 秒刷一条会把日志淹掉，
+    /// 可结论错了又必须留证据（上一版判定错误却一声不响，问题一直查不出来）。
+    probe_key: String,
 }
 
 static BAR: OnceLock<Mutex<BarState>> = OnceLock::new();
@@ -383,12 +394,16 @@ fn state() -> &'static Mutex<BarState> {
             heal_stage: 0,
             heal_at: 0,
             was_lost: false,
+            was_covered: false,
+            cover_ticks: 0,
+            raise_at: 0,
             heal_ticks: 0,
             settling: false,
             was_strip_missing: false,
             layout_sig: String::new(),
             drop_target: None,
             probe: Vec::new(),
+            probe_key: String::new(),
         })
     })
 }
@@ -898,13 +913,27 @@ fn painted_but_invisible(hwnd: HWND) -> Verdict {
     //  · 压在头上的是任务栏 → 不是「正常被盖」，那是长条掉到任务栏后面了，
     //    用户看到的就是整条消失（以前这里一律 return，于是看门狗永远
     //    不认为有问题，托盘点「显示主界面」也什么都不做）；
-    //  · 别的情况（Dock 模式没勾置顶、显示桌面把桌面抬上来）是正常的，别去抢。
+    //  · 任务栏模式 / 用户勾了置顶 → 长条本该压在最前面，被**任何**窗口盖住都是
+    //    异常。录屏软件的全屏遮罩、抓屏工具的边框层都会盖住它，而此时
+    //    `IsWindowVisible`、位置、样式全都正常 —— 旧代码在这里一律当「正常被盖」，
+    //    于是用户在录屏时看到主界面消失，托盘点「显示主界面」也毫无反应，
+    //    只能退出重开（重开的窗口天然在置顶带最前面，所以一开就回来）。
+    //  · Dock 模式没勾置顶（显示桌面把桌面抬上来之类）才是正常的，别去抢。
     if at != hwnd {
-        return if is_taskbar_window(at) {
-            Verdict::Bad("掉到任务栏后面")
-        } else {
-            Verdict::Ok
-        };
+        if is_taskbar_window(at) {
+            return Verdict::Bad("掉到任务栏后面");
+        }
+        // 自己的面板 / 改名窗 / 提示框压着，正常
+        if is_own_process(at) {
+            return Verdict::Ok;
+        }
+        // 锁的顺序统一成「先 cfg 后 state」
+        let topmost = app().cfg.lock().unwrap().bar.topmost;
+        let in_bar = state().lock().unwrap().in_bar;
+        if in_bar || topmost {
+            return Verdict::Bad("被别的窗口盖住");
+        }
+        return Verdict::Ok;
     }
     // 跟「上一次画出来的颜色」逐点比对：多数点对不上，就说明屏幕上
     // 那块地方是别的画面。用画布自己的像素当参照，采样点落在图标/文字上也不会误判。
@@ -968,6 +997,25 @@ fn recover(why: &str) {
             layout_and_paint();
             mark_zombie_rebuild();
         }
+        // 被别的窗口（录屏遮罩 / 抓屏工具 / 别的置顶工具）压在头上：画面是好的，
+        // 只是层级被抢了。**不能重建窗口**（重建出来一样被盖），抬到置顶带最前即可。
+        "被别的窗口盖住" => {
+            // 先把句柄取出来再动 —— `if let Some(h) = state().lock()...` 的临时
+            // guard 会活到整个 if let 结束，块内再锁一次就死锁。
+            let hwnd = state().lock().unwrap().hwnd;
+            if let Some(h) = hwnd {
+                let name = who_covers(h)
+                    .map(|c| format!("{:?}（{}）", c, class_of(c)))
+                    .unwrap_or_else(|| "未知窗口".into());
+                log::info(&format!("长条被 {name} 盖住：抬到置顶带最前"));
+                raise_topmost_front(h);
+                repaint(h);
+            }
+            // 这里不设 `LAST_ZOMBIE_REBUILD`：抬层级很便宜，被反复抢时每两三秒
+            // 抬一次都行；走那个 15 秒冷却反而不够快（用户正在录屏，看不到界面）。
+            state().lock().unwrap().raise_at = unsafe { GetTickCount64() };
+            TICKS.store(0, Ordering::Relaxed);
+        }
         // 其余都是「分层内容没合成上去」。**第一级先照 v1.0.8 的老办法把长条
         // 重新挂一次任务栏**：那时候每轮重排都无条件 `SetParent`，副作用就是
         // 外壳会重建子窗口的重定向表面，内容被丢掉时正好靠它恢复。v1.0.9 把这个
@@ -984,13 +1032,18 @@ fn recover(why: &str) {
             };
             if !tried && !float && crate::taskbar::is_child_of_taskbar(h) {
                 state().lock().unwrap().reattach_tried = true;
-                log::info(&format!("长条{why}：重新挂一次任务栏（重建重定向表面）"));
+                log::info(&format!(
+                    "长条{why}：重新挂一次任务栏（重建重定向表面），现场 {}",
+                    describe(h)
+                ));
                 crate::taskbar::reattach(h);
                 // 重挂之后坐标系/位置要重算一遍，顺带重推画面
                 layout_and_paint();
                 repaint(h);
-                // 不置 `LAST_ZOMBIE_REBUILD`：5 秒后要能马上复查，坏了立刻进第二级
-                TICKS.store(0, Ordering::Relaxed);
+                // 不置 `LAST_ZOMBIE_REBUILD`：要能马上复查，坏了立刻进第二级。
+                // TICKS 置 18 而不是 0：下一次体检在 7 个 tick（约 1.4 秒）后，
+                // 不用干等满 5 秒 —— 用户正盯着一块空白，这一级无效就赶紧换下一级。
+                TICKS.store(18, Ordering::Relaxed);
             } else {
                 recover_by_float(why);
             }
@@ -1070,39 +1123,101 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
     hwnd == tb || unsafe { GetAncestor(hwnd, GA_ROOT) == tb }
 }
 
-/// 长条上面压的是不是任务栏本身。
+/// 长条现在被谁压在头上？返回那个窗口的句柄。
 ///
-/// 贴条贴在任务栏那一条里，任务栏盖在它头上等于「看不见」。任务栏是置顶窗口，
-/// 用户点它 / 系统刷新它都会把它提到置顶带最前面，光靠 `WS_EX_TOPMOST`
-/// 挡不住，得把它重新提到置顶带最前。
+/// **必须用命中测试，不能用 z-order 链**。任务栏模式下长条的 `owner` 就是任务栏
+/// （见 `taskbar::pin`），Windows 会把 owner 排在 owned 的**紧前方** —— 拿
+/// `GetWindow(hwnd, GW_HWNDPREV)` 往上走，几步就撞到任务栏，可它根本盖不住长条
+/// （拥有关系的窗口永远显示在 owner 之上）。旧实现正是这么判的，于是用户每次
+/// 跟任务栏互动（鼠标移到别的程序图标上）都会误报一次「被任务栏盖住」，接着
+/// 抬一次 z-order —— 屏幕上就是「主界面必定闪一下」，日志里那串
+/// 「任务栏=true，抬到置顶带最前」全是误报。
 ///
-/// 只认任务栏本身：别的置顶窗口（输入法候选框等）压在头上是正常的，
-/// 一律抬走会跟输入法打架。
-fn covered_by_taskbar(hwnd: HWND) -> bool {
-    let Some(tb) = crate::taskbar::taskbar() else {
-        return false;
+/// 命中测试只取**中心点**：胶囊在垂直中线上一定不透明（圆角半径最多到短边一半），
+/// 而 1/4 / 3/4 处在窄条上会落到圆角外的透明像素，命中的是下层窗口，反而误判。
+fn who_covers(hwnd: HWND) -> Option<HWND> {
+    let (origin, w, h) = {
+        let s = state().lock().unwrap();
+        (s.origin, s.win_w, s.win_h)
     };
-    unsafe {
-        let mut h = GetWindow(hwnd, GW_HWNDPREV);
-        // 往上走一小段就够了：任务栏是置顶窗口，真压在上面的话几步内就能撞到
-        for _ in 0..16 {
-            let Ok(cur) = h else { break };
-            if cur.0.is_null() {
-                break;
-            }
-            if cur == tb {
-                return true;
-            }
-            h = GetWindow(cur, GW_HWNDPREV);
-        }
+    if w <= 4 || h <= 4 {
+        return None;
     }
-    false
+    let pt = POINT {
+        x: origin.x + w / 2,
+        y: origin.y + h / 2,
+    };
+    let hit = unsafe { WindowFromPoint(pt) };
+    if hit.0.is_null() || hit == hwnd {
+        return None;
+    }
+    // 命中自己的子窗口 / 被系统套的一层壳，也算自己
+    if unsafe { GetAncestor(hit, GA_ROOT) } == hwnd {
+        return None;
+    }
+    // 自己进程的其它窗口（面板、改名窗、错误提示框）压在长条上是正常的 ——
+    // 那不是「被别人抢了层级」，抬 z-order 反而会把它们盖掉。
+    if is_own_process(hit) {
+        return None;
+    }
+    Some(hit)
+}
+
+/// 这个窗口是不是本进程的（面板 / 改名窗 / 对话框都算）。
+fn is_own_process(h: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid == std::process::id()
 }
 
 /// 长条现在是不是在置顶层
 fn is_topmost(hwnd: HWND) -> bool {
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     ex & WS_EX_TOPMOST.0 as isize != 0
+}
+
+/// 「长条被别的窗口压在头上」的处置：连续 3 tick（600ms）才动手，动手后
+/// 2 秒内不再重复抬。
+///
+/// 为什么要去抖：任务栏一刷新、别的置顶窗口一动，中心点的命中结果会有几帧抖动；
+/// 一抖就抬 z-order，屏幕上就是「闪一下」—— 用户测出来的就是「鼠标从桌面移到
+/// 任务栏其他程序图标，主界面必定闪一下」。真被盖住时 600ms 内照样会抬回来。
+fn raise_if_covered(hwnd: HWND, cover: Option<HWND>) {
+    let (first, due, name) = {
+        let mut s = state().lock().unwrap();
+        let first = !s.was_covered;
+        s.was_covered = true;
+        s.cover_ticks = s.cover_ticks.saturating_add(1);
+        let now = unsafe { GetTickCount64() };
+        let due = s.cover_ticks >= 3 && now.saturating_sub(s.raise_at) >= 2_000;
+        if due {
+            s.raise_at = now;
+            s.cover_ticks = 0;
+        }
+        let name = cover
+            .map(|h| format!("{:?}（{}）", h, class_of(h)))
+            .unwrap_or_else(|| "层级掉了".to_string());
+        (first, due, name)
+    };
+    if first {
+        log::info(&format!(
+            "看门狗：长条被压住（topmost={} 遮挡者={}），600ms 后抬到置顶带最前",
+            is_topmost(hwnd),
+            name
+        ));
+    }
+    if due {
+        raise_topmost_front(hwnd);
+    }
+}
+
+/// 这一 tick 没被压住：把去抖计数清掉。
+fn clear_covered() {
+    let mut s = state().lock().unwrap();
+    s.was_covered = false;
+    s.cover_ticks = 0;
 }
 
 /// 「留守」看门狗（每 200ms 一次）。
@@ -1173,14 +1288,40 @@ fn watchdog(hwnd: HWND) {
     //    每 5 秒查一次；真坏了就重建，重建后 60 秒内不再折腾（避免和外壳打架）。
     TICKS.fetch_add(1, Ordering::Relaxed);
     if TICKS.load(Ordering::Relaxed) % 25 == 0 {
-        match painted_but_invisible(hwnd) {
-            Verdict::Bad(why) if zombie_rebuild_due() => {
-                log::info(&format!("看门狗：长条{why}，开始恢复"));
-                recover(why);
-                return;
+        let verdict = painted_but_invisible(hwnd);
+        // 只在「结论变了」的时候记日志：每 5 秒刷一条会把日志淹掉，
+        // 可真出事时又必须有据可查（上一版就是判断错了还一声不响）。
+        let key = match &verdict {
+            Verdict::Ok => "ok".to_string(),
+            Verdict::Unknown => "unknown".to_string(),
+            Verdict::Bad(why) => format!("bad:{why}"),
+        };
+        let changed = {
+            let mut s = state().lock().unwrap();
+            let c = s.probe_key != key;
+            s.probe_key = key;
+            c
+        };
+        match verdict {
+            Verdict::Bad(why) => {
+                if changed {
+                    log::info(&format!("看门狗：长条{why}，现场 {}", describe(hwnd)));
+                }
+                if zombie_rebuild_due() {
+                    log::info(&format!("看门狗：长条{why}，开始恢复"));
+                    recover(why);
+                    return;
+                }
             }
-            Verdict::Bad(_) | Verdict::Unknown => {}
+            Verdict::Unknown => {
+                if changed {
+                    log::info("看门狗：屏幕像素采不到，这次不判定");
+                }
+            }
             Verdict::Ok => {
+                if changed {
+                    log::info("看门狗：长条画面正常");
+                }
                 // 画出来了：清掉「重挂试过了」的标记，下次坏了还能再修一次
                 let mut s = state().lock().unwrap();
                 s.reattach_tried = false;
@@ -1195,41 +1336,33 @@ fn watchdog(hwnd: HWND) {
         //    a. 任务栏被最小化 → 被拥有的贴条跟着不可见（IsWindowVisible 还是 true）；
         //       `maintain_pin` 负责摘掉 owner 让它自己撑着；
         //    b. 桌面被抬到置顶带最前面 → 中心点不再归自己；
-        //    c. 任务栏自己被提到置顶带最前面 → 任务栏盖在贴条头上（贴条就在它那条里）。
+        //    c. 别的置顶窗口（录屏遮罩、抓屏工具）抢到最前面 → 中心点不再归自己。
         //
-        //    判据只认「桌面」「任务栏」这两类窗口。不能写成「只要中心点不是自己
-        //    就抬」—— Win11 的任务栏内容由 XAML 岛渲染，那个岛有时会出现在
-        //    `WindowFromPoint` 结果里，那样每 200ms 都会跟任务栏抢一次 z-order。
+        //    判据用**命中测试**（`who_covers`），不用 z-order 链：长条的 owner 就是
+        //    任务栏，owner 在 z 序上紧邻在它前面是正常结构，不是遮挡（详见
+        //    `who_covers` 的注释）。用 z-order 判会让鼠标每次跟任务栏互动都误报一次，
+        //    抬 z-order 就闪一下。
         maintain_pin(hwnd);
         // Win10 的长条是任务栏的**子窗口**，z-order 由任务栏管、也压不到任务栏之上，
-        // 「被任务栏盖住」这条判据只在 Win11 的顶层贴条上成立。
+        // 「被压住」这条判据只在 Win11 的顶层贴条上成立。
         let win11 = crate::taskbar::is_win11();
         // 已经改走顶层贴条（`force_float`）时和 Win11 完全同构：不是置顶、
-        // 或者被任务栏/桌面压在头上，都算「看不见」，要抬到置顶带最前面。
+        // 或者被别人压在头上，都算「看不见」，要抬到置顶带最前面。
         let float = state().lock().unwrap().force_float;
+        let cover = if win11 || float {
+            who_covers(hwnd)
+        } else {
+            None
+        };
         let lost = if win11 || float {
-            !is_topmost(hwnd) || covered_by_desktop(hwnd) || covered_by_taskbar(hwnd)
+            !is_topmost(hwnd) || cover.is_some()
         } else {
             covered_by_desktop(hwnd)
         };
         if lost {
-            let first = {
-                let mut s = state().lock().unwrap();
-                let first = !s.was_lost;
-                s.was_lost = true;
-                first
-            };
-            if first {
-                log::info(&format!(
-                    "看门狗：长条被盖住（topmost={} 桌面={} 任务栏={}），抬到置顶带最前",
-                    is_topmost(hwnd),
-                    covered_by_desktop(hwnd),
-                    covered_by_taskbar(hwnd)
-                ));
-            }
-            raise_topmost_front(hwnd);
+            raise_if_covered(hwnd, cover);
         } else {
-            state().lock().unwrap().was_lost = false;
+            clear_covered();
         }
         return;
     }
@@ -1238,6 +1371,12 @@ fn watchdog(hwnd: HWND) {
     if user_topmost {
         if raised {
             state().lock().unwrap().raised_for_desktop = false;
+        }
+        // 勾了置顶就该一直压在最前面：被别的窗口（录屏遮罩、抓屏工具）抢了层级时，
+        // `IsWindowVisible` / 位置 / 样式全都正常，只有命中测试看得出来 —— 这里补回来。
+        match who_covers(hwnd) {
+            Some(c) => raise_if_covered(hwnd, Some(c)),
+            None => clear_covered(),
         }
         return;
     }
@@ -2237,19 +2376,51 @@ fn paint(hwnd: HWND, w: i32, h: i32) {
     }
 
     crate::render::push_layered(hwnd, &canvas);
-    // 顺手记下三个采样点「本该是什么颜色」，给 `painted_but_invisible` 当参照。
+    // 顺手记下几个采样点「本该是什么颜色」，给 `painted_but_invisible` 当参照。
     // 拿画布自己的像素做参照，比拿底板色硬比靠谱：采样点正好落在图标或文字上
     // 也不会误判（我们比的是「我们画的那一笔」和「屏幕上那一笔」）。
     // 坐标存**相对窗口**的，屏幕坐标在比对时用 `s.origin` 现算 —— 拖动后
     // 窗口挪了位置，采样点跟着走，不会拿旧位置去比而误判成「没画出来」。
-    let mut probe = Vec::with_capacity(3);
-    for fx in [0.25f32, 0.5, 0.75] {
-        let px = ((w as f32 * fx) as i32).clamp(0, w - 1);
-        let py = (h / 2).clamp(0, h - 1);
-        let i = ((py * w + px) * 4) as usize;
-        if i + 3 < canvas.px.len() {
-            // 画布是 BGRA（和 DIB 同序）
-            probe.push((px, py, (canvas.px[i + 2], canvas.px[i + 1], canvas.px[i])));
+    //
+    // **采样点必须挑「和底色差得最多」的像素**，不能按固定比例取三个点。
+    // 用户把长条底色设成和任务栏一个色时（本机 box_bg=#00393B，任务栏也是它），
+    // 固定点位会全部落在纯底色上：画面掉了以后屏幕那片正好也是同一个底色，
+    // 逐点比对**全都对得上**，于是被判成「画出来了」——看门狗从此不管，
+    // 用户看到的就是「主界面消失，只能退出重开」。按桶挑反差最大的点，
+    // 画面还在时命中图标/文字，画面掉了就必然对不上。
+    let mut probe = Vec::with_capacity(6);
+    const BUCKETS: i32 = 6;
+    let inner_w = (w - 4).max(1);
+    for b in 0..BUCKETS {
+        let x0 = 2 + inner_w * b / BUCKETS;
+        let x1 = 2 + inner_w * (b + 1) / BUCKETS;
+        let mut best: Option<(i32, i32, (u8, u8, u8), i32)> = None;
+        for px in x0..(x1.max(x0 + 1)).min(w - 2) {
+            for py in 2..(h - 2).max(3) {
+                let i = ((py * w + px) * 4) as usize;
+                if i + 3 >= canvas.px.len() {
+                    continue;
+                }
+                // 半透明（圆角外侧、抗锯齿边缘）不算：那里窗口本来就透过去，
+                // 屏幕上是底下的任务栏，拿来比对只会误判成「没画出来」。
+                if canvas.px[i + 3] < 240 {
+                    continue;
+                }
+                // 画布是 BGRA（和 DIB 同序）
+                let c = (canvas.px[i + 2], canvas.px[i + 1], canvas.px[i]);
+                let d = (c.0 as i32 - bg.0 as i32).abs()
+                    + (c.1 as i32 - bg.1 as i32).abs()
+                    + (c.2 as i32 - bg.2 as i32).abs();
+                if best.map(|(_, _, _, bd)| d > bd).unwrap_or(true) {
+                    best = Some((px, py, c, d));
+                }
+            }
+        }
+        // 反差太小意味着这一桶全是底色，拿它当参照等于没参照
+        if let Some((px, py, c, d)) = best {
+            if d >= 40 {
+                probe.push((px, py, c));
+            }
         }
     }
     state().lock().unwrap().probe = probe;
@@ -2703,6 +2874,7 @@ pub fn show() {
         rebuild();
     }
     let Some(hwnd) = state().lock().unwrap().hwnd else {
+        log::info("托盘显示：重建后仍没有窗口句柄，本次显示无法执行");
         return;
     };
     // 先重排一次：拿回正确的大小/位置，顺带把长条抬到普通窗口最上层
@@ -2739,6 +2911,20 @@ pub fn show() {
     // 有「窗口其实被 owner 藏了、IsWindowVisible 还是 true」的情况，
     // 于是点托盘菜单什么都不会发生。
     reassert(hwnd);
+    // 用户点名要显示：置顶模式下再把它压到**置顶带最前**。
+    //
+    // `reassert` 只负责把窗口归进置顶带（`HWND_TOPMOST`），在带里排第几它不管。
+    // 录屏工具的全屏遮罩、抓屏工具的边框层这类窗口抢到最前面时，长条就被盖住了，
+    // 而「被别的窗口盖住」在 `IsWindowVisible` / 位置 / 样式里完全看不出来 ——
+    // 托盘点「显示主界面」于是像没反应，用户只能退出重开（新窗口天然在最前，
+    // 这正好解释了「重启就好了」）。这一步保证这个菜单项永远有用。
+    {
+        let topmost = app().cfg.lock().unwrap().bar.topmost;
+        let in_bar = state().lock().unwrap().in_bar;
+        if need_topmost(in_bar, topmost) {
+            raise_topmost_front(hwnd);
+        }
+    }
     repaint(hwnd);
     // 断言完还是看不见，就别再自欺欺人了：过渡态里外壳可能把这个窗口弄成
     // 「活着、但 DWM 永远不合成」的僵尸，光重建没用（下一轮又会被塞回任务栏
@@ -2752,6 +2938,12 @@ pub fn show() {
         // 窗口本身「可见」，只是画面没推上去（远程桌面 / 外壳重排之后常见）。
         // 光看重不看得见永远进不来这个分支，于是点「显示主界面」像没反应。
         log::info(&format!("托盘显示后长条{why}，开始恢复"));
+        // 用户点名要看见它，就别走「先重挂一次任务栏试试」那条要再等一秒多的路：
+        // 把第一级标成已试过，直接进最狠的一级（放弃嵌入 + 重建窗口）——
+        // 那和用户「退出重开」做的是同一件事，是新开一个窗口，画面必然是真画上去的。
+        // 光调 `HWND_TOPMOST` / 重推 `UpdateLayeredWindow` 对这种「窗口活着但
+        // 永远不合成」的僵尸无效（实测：ULW 返回成功，屏幕上一个像素都不变）。
+        state().lock().unwrap().reattach_tried = true;
         recover(why);
     }
 }
