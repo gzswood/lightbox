@@ -163,6 +163,9 @@ fn main() {
         &config::root_dir().join("lightbox.log"),
         config::load_raw().diagnostics || FORCE_DIAG,
     );
+    // panic 现场单独落盘：GUI 程序没有控制台，panic 信息写 stderr 等于写虚空。
+    // 日志开关关着也装（文件只在真 panic 时才创建，平时零残留）。
+    log::install_panic_hook(&config::root_dir().join("lightbox.log"));
 
     // 单实例：拿不到命名互斥体说明已经有一个在跑
     let _instance = match acquire_instance() {

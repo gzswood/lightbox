@@ -101,8 +101,8 @@ static MON_SIG: Mutex<String> = Mutex::new(String::new());
 const HEAL_REBUILD_MS: u64 = 7_000;
 /// 重建后多久复查一次（毫秒）
 const HEAL_RECHECK_MS: u64 = 6_000;
-/// 复查仍然看不见时，改顶层贴条后多久再记一次现场（毫秒）
-const HEAL_FLOAT_MS: u64 = 10_000;
+/// 最后一次重建后多久再记一次现场（毫秒）
+const HEAL_LAST_MS: u64 = 10_000;
 
 /// 显示器几何签名：分辨率 + 位置 + 缩放
 fn monitors_sig() -> String {
@@ -129,7 +129,6 @@ fn begin_display_transition(reason: &str) {
     s.settling = true;
     s.heal_ticks = HEAL_TICKS;
     s.layout_sig.clear();
-    s.reattach_tried = false;
     s.heal_stage = 1;
     s.heal_at = unsafe { GetTickCount64() } + HEAL_REBUILD_MS;
     log::info(&format!(
@@ -140,12 +139,12 @@ fn begin_display_transition(reason: &str) {
 
 /// 显示变化后的「重建阶梯」，每秒走一级，到点才动。
 ///
-/// 1 → 销毁重建长条窗口（等同于退出重开）
-/// 2 → 复查：确实还看不见就换成顶层贴条（和面板同一种窗口，面板能显示）
+/// 1 → 销毁重建长条窗口（等同于退出重开，重建时重新嵌回任务栏）
+/// 2 → 复查：还看不见就再重建一次（第一次可能撞在外壳重排途中）
 /// 3 → 记一次现场就收工（再修也是重复劳动，交给看门狗）
 ///
-/// 只在**确定**看不见的时候升级；判断不了（采不到屏幕像素）就停在原地，
-/// 绝不因为「可能坏了」把好好的界面拆成贴条。
+/// 只在**确定**看不见的时候升级；判断不了（采不到屏幕像素）就停在原地。
+/// 全程保持嵌入任务栏，不再有「降级成顶层贴条」那一级。
 fn heal_ladder() {
     let (stage, at, keep) = {
         let s = state().lock().unwrap();
@@ -175,12 +174,11 @@ fn heal_ladder() {
         }
         2 => match painted_but_invisible(hwnd) {
             Verdict::Bad(why) => {
-                log::info(&format!("显示变化自愈：重建后仍{why}，改顶层贴条"));
-                state().lock().unwrap().force_float = true;
+                log::info(&format!("显示变化自愈：重建后仍{why}，再重建一次（保持嵌入任务栏）"));
                 rebuild();
                 let mut s = state().lock().unwrap();
                 s.heal_stage = 3;
-                s.heal_at = unsafe { GetTickCount64() } + HEAL_FLOAT_MS;
+                s.heal_at = unsafe { GetTickCount64() } + HEAL_LAST_MS;
             }
             Verdict::Ok => {
                 log::info("显示变化自愈：重建后长条已可见，结束");
@@ -192,7 +190,7 @@ fn heal_ladder() {
             }
         },
         3 => {
-            log::info(&format!("显示变化自愈：顶层贴条现场 {}", describe(hwnd)));
+            log::info(&format!("显示变化自愈：重建两次后现场 {}", describe(hwnd)));
             state().lock().unwrap().heal_stage = 0;
         }
         _ => state().lock().unwrap().heal_stage = 0,
@@ -295,38 +293,19 @@ struct BarState {
     /// Win11 任务栏模式：任务栏自己不可用（被最小化 / 句柄失效）时，
     /// 是不是已经把 owner 摘掉自己撑着了
     pin_detached: bool,
-    /// 任务栏模式下**放弃嵌入**、改成跟 Win11 一样的顶层贴条。
-    ///
-    /// Win10 原本是把长条 `SetParent` 成 `Shell_TrayWnd` 的子窗口。这条路一旦
-    /// 被外壳搞坏（远程桌面里点一下长条就整条不再合成，还照样能点出面板），
-    /// 重建窗口是**没用的**——新窗口下一轮又会被塞回任务栏当子窗口，还是同一
-    /// 个不合成的位置。只能换一条实现路径：摘出来当顶层窗口、自己置顶压在
-    /// 任务栏那条上（和面板同一种窗口，面板能正常显示就证明这条路可行）。
-    force_float: bool,
-    /// 已经试过「重新挂一次任务栏」（`taskbar::reattach`）了吗。
-    ///
-    /// 恢复分两级：先按 v1.0.8 的老办法重挂一次（副作用就是外壳重建子窗口的
-    /// 重定向表面），5 秒后还不行才退回顶层贴条。健康了就清掉，下次还能再修。
-    reattach_tried: bool,
-    /// 顶层贴条被任务栏反复压到后面的次数。
-    ///
-    /// 贴条和任务栏都是置顶窗口，鼠标每点一下任务栏，外壳就把任务栏抬到贴条
-    /// 前面 —— 贴条整条被盖住，看门狗抬回来，用户看到的就是「点任务栏主界面
-    /// 闪一下」。正常做法是嵌回任务栏（父子关系下任务栏永远压不到它），所以
-    /// 这里累积到几次就申请一次重嵌。
-    taskbar_wars: u32,
-    /// 申请「改回嵌入任务栏」的标记，由看门狗的下一拍消费。
-    want_repin: bool,
-    /// 上一次真正动手重嵌的时刻（毫秒）。失败也隔 2 分钟再试，
-    /// 免得在「嵌进去就画不出来」的机器上每几秒重建一次，比闪烁还糟。
-    repin_at: u64,
+    // 注意：v1.0.15 曾有 force_float / reattach_tried / taskbar_wars /
+    // want_repin / repin_at 五个字段，负责在「嵌入任务栏」和「顶层贴条」之间
+    // 横跳。2026-12-10 实测这条备胎路会自持成死循环：贴条被任务栏按钮区压住
+    // → 攒够 3 次自动嵌回 → 嵌入态画不出 → 又降级贴条，每 2 分钟一轮，用户没
+    // 碰鼠标也反复消失/出现。现已全部删除：Win10 永远嵌在任务栏里，画不出就
+    // 重建窗口（重建时重新 SetParent 嵌回），没有第二条渲染路径。
     /// 显示变化后的「重建阶梯」走到第几级（0 = 没在修）。
     ///
     /// 远程桌面断开重连之后，长条会变成「能点、屏幕上看不见」的空壳。
     /// 用户已经验证过「退出软件重开」能恢复 —— 那就照着做同一件事：
     /// **把长条窗口整个销毁重建**。这一步不靠任何探测（探针在那种环境下
     /// 可能采不到屏幕像素），到点就执行；修好了再谈别的。
-    /// 1 = 等重建；2 = 等复查（还不正常就换顶层贴条）；0 = 完事。
+    /// 1 = 等重建；2 = 等复查（还不行就再重建一次）；0 = 完事。
     heal_stage: u32,
     /// 阶梯下一级什么时候执行（毫秒，`GetTickCount64`）
     heal_at: u64,
@@ -401,11 +380,6 @@ fn state() -> &'static Mutex<BarState> {
             keep: true,
             raised_for_desktop: false,
             pin_detached: false,
-            force_float: false,
-            reattach_tried: false,
-            taskbar_wars: 0,
-            want_repin: false,
-            repin_at: 0,
             heal_stage: 0,
             heal_at: 0,
             was_lost: false,
@@ -857,8 +831,8 @@ static TICKS: AtomicU32 = AtomicU32::new(0);
 static REPAINT_TICKS: AtomicU32 = AtomicU32::new(0);
 /// 上一次因为「画面没推上去」重建的时刻：15 秒内不重复折腾。
 ///
-/// 这个值不能太长：`recover_by_float` 第一次只是换一条渲染路径，真坏了用户
-/// 就是「点了没反应」；以前写 60 秒，等于一分钟内点了都没反应。
+/// 这个值不能太长：重建是唯一恢复手段，真坏了用户就是「点了没反应」；
+/// 以前写 60 秒，等于一分钟内点了都没反应。
 static LAST_ZOMBIE_REBUILD: AtomicU64 = AtomicU64::new(0);
 
 fn zombie_rebuild_due() -> bool {
@@ -1031,37 +1005,25 @@ fn recover(why: &str) {
             state().lock().unwrap().raise_at = unsafe { GetTickCount64() };
             TICKS.store(0, Ordering::Relaxed);
         }
-        // 其余都是「分层内容没合成上去」。**第一级先照 v1.0.8 的老办法把长条
-        // 重新挂一次任务栏**：那时候每轮重排都无条件 `SetParent`，副作用就是
-        // 外壳会重建子窗口的重定向表面，内容被丢掉时正好靠它恢复。v1.0.9 把这个
-        // 多余的 `SetParent` 省掉了，于是从 v1.0.9 起出现「远程桌面里主界面消失
-        // 就再也回不来」。重挂不行（5 秒后复查还坏）再退回顶层贴条（第二级）。
+        // 其余都是「分层内容没合成上去」。**唯一的办法是重建窗口**：
+        // 新窗口会在 `layout_and_paint` 里重新 `SetParent` 嵌回任务栏，等于
+        // 换了一张全新的重定向表面（和用户「退出软件重开」是同一件事）。
+        //
+        // v1.0.15 以前这里分两级 —— 先 `reattach` 重挂一次，不行就降级成顶层
+        // 贴条。那条降级路会自持成死循环（贴条被任务栏按钮区压 → 自动嵌回 →
+        // 画不出 → 又降级），2026-12-10 实测每 2 分钟一轮、反复消失出现。
+        // 现在不再有备胎：只重建、只嵌入，重建次数由 `LAST_ZOMBIE_REBUILD` 限流。
         _ => {
-            let (hwnd, tried, float) = {
-                let s = state().lock().unwrap();
-                (s.hwnd, s.reattach_tried, s.force_float)
-            };
-            let Some(h) = hwnd else {
-                recover_by_float(why);
-                return;
-            };
-            if !tried && !float && crate::taskbar::is_child_of_taskbar(h) {
-                state().lock().unwrap().reattach_tried = true;
+            if let Some(h) = state().lock().unwrap().hwnd {
                 log::info(&format!(
-                    "长条{why}：重新挂一次任务栏（重建重定向表面），现场 {}",
+                    "长条{why}：重建窗口（重新嵌入任务栏），现场 {}",
                     describe(h)
                 ));
-                crate::taskbar::reattach(h);
-                // 重挂之后坐标系/位置要重算一遍，顺带重推画面
-                layout_and_paint();
-                repaint(h);
-                // 不置 `LAST_ZOMBIE_REBUILD`：要能马上复查，坏了立刻进第二级。
-                // TICKS 置 18 而不是 0：下一次体检在 7 个 tick（约 1.4 秒）后，
-                // 不用干等满 5 秒 —— 用户正盯着一块空白，这一级无效就赶紧换下一级。
-                TICKS.store(18, Ordering::Relaxed);
             } else {
-                recover_by_float(why);
+                log::info(&format!("长条{why}：窗口已失效，重建并嵌入任务栏"));
             }
+            mark_zombie_rebuild();
+            rebuild();
         }
     }
 }
@@ -1090,38 +1052,6 @@ fn describe(hwnd: HWND) -> String {
         cloaked(hwnd),
         is_topmost(hwnd)
     )
-}
-
-/// 「窗口活着、也能点，但屏幕上什么都没有」的兜底恢复：**放弃嵌入任务栏**，
-/// 改成顶层贴条，然后重建。
-///
-/// 为什么不直接重建：Win10 下长条是 `Shell_TrayWnd` 的**子窗口**，重建出来的
-/// 新窗口下一轮 `layout_and_paint` 又会被 `SetParent` 塞回去，还是同一个不合成
-/// 的位置 —— 用户看到的就是「重建了也没反应」。摘出来当顶层窗口才是真的换了
-/// 一条渲染路径：面板就是顶层分层窗口，它能正常显示，说明这条路是通的。
-fn recover_by_float(why: &str) {
-    let (hwnd, already) = {
-        let mut s = state().lock().unwrap();
-        let was = s.force_float;
-        s.force_float = true;
-        (s.hwnd, was)
-    };
-    match hwnd {
-        Some(h) => {
-            log::info(&format!(
-                "长条{why}：{}。现场 {}",
-                if already {
-                    "已是顶层贴条仍未恢复"
-                } else {
-                    "放弃嵌入任务栏，改顶层贴条"
-                },
-                describe(h)
-            ));
-        }
-        None => log::info(&format!("长条{why}：窗口已失效，直接重建")),
-    }
-    mark_zombie_rebuild();
-    rebuild();
 }
 
 /// 这个窗口是不是任务栏本身（或者任务栏的子窗口）。
@@ -1197,32 +1127,25 @@ fn is_topmost(hwnd: HWND) -> bool {
 /// 2 秒内不再重复抬。
 ///
 /// 为什么要去抖：任务栏一刷新、别的置顶窗口一动，中心点的命中结果会有几帧抖动；
-/// 一抖就抬 z-order，屏幕上就是「闪一下」—— 用户测出来的就是「鼠标从桌面移到
-/// 任务栏其他程序图标，主界面必定闪一下」。真被盖住时 600ms 内照样会抬回来。
+/// 一抖就抬 z-order，屏幕上就是「闪一下」。真被盖住时 600ms 内照样会抬回来。
+///
+/// v1.0.15 曾在这里「攒任务栏遮挡次数 → 自动嵌回任务栏」。那条逻辑是给降级
+/// 贴条兜底的：贴条和置顶任务栏平级抢层级才会被压。现在 Win10 永远嵌入（子窗口，
+/// 任务栏压不到），攒次数嵌回已随降级路一并删除。
 fn raise_if_covered(hwnd: HWND, cover: Option<HWND>) {
-    // 压在头上的是**任务栏本身**（或它的子窗口）时不能等：这一种没有任何歧义
-    // —— 整条长条都在任务栏后面，屏幕上就是空的，用户看到的就是「闪一下」。
-    // 而且它必定是「贴条（`force_float`）和置顶的任务栏平级抢 z-order」造成的：
-    // 鼠标每点一下任务栏，外壳就把任务栏抬上来一次。所以这里当拍就抬回去
-    // （不走去抖、不吃 2 秒冷却），同时攒次数，够数就申请嵌回任务栏。
+    // Win11 的贴条被任务栏压住时没有歧义（整条都在任务栏后面，屏幕上就是空的），
+    // 当拍就抬回去，不走去抖 / 冷却。其它遮挡者仍按 600ms 去抖。
     let by_taskbar = matches!(cover, Some(c) if is_taskbar_window(c));
-    let (first, due, name, wars, fast) = {
+    let (first, due, name) = {
         let mut s = state().lock().unwrap();
-        // 「当拍就抬」只对**贴条**（`force_float`）成立：那条路和置顶的任务栏
-        // 平级，任务栏一点就能压上来，没有歧义。正常的嵌入/层级关系下要是被
-        // 任务栏盖住，仍按原来的去抖 + 冷却办，别去和它抢。
-        let fast = by_taskbar && (s.force_float || crate::taskbar::is_win11());
         let first = !s.was_covered;
         s.was_covered = true;
         s.cover_ticks = s.cover_ticks.saturating_add(1);
         let now = unsafe { GetTickCount64() };
+        let fast = by_taskbar && crate::taskbar::is_win11();
         let due = if fast {
             s.raise_at = now;
             s.cover_ticks = 0;
-            s.taskbar_wars = s.taskbar_wars.saturating_add(1);
-            if s.taskbar_wars >= 3 {
-                s.want_repin = true;
-            }
             true
         } else {
             let due = s.cover_ticks >= 3 && now.saturating_sub(s.raise_at) >= 2_000;
@@ -1235,14 +1158,14 @@ fn raise_if_covered(hwnd: HWND, cover: Option<HWND>) {
         let name = cover
             .map(|h| format!("{:?}（{}）", h, class_of(h)))
             .unwrap_or_else(|| "层级掉了".to_string());
-        (first, due, name, s.taskbar_wars, fast)
+        (first, due, name)
     };
     if first {
         log::info(&format!(
             "看门狗：长条被压住（topmost={} 遮挡者={}），{}",
             is_topmost(hwnd),
             name,
-            if fast {
+            if by_taskbar {
                 "是任务栏，立刻抬回最前".to_string()
             } else {
                 "600ms 后抬到置顶带最前".to_string()
@@ -1250,34 +1173,8 @@ fn raise_if_covered(hwnd: HWND, cover: Option<HWND>) {
         ));
     }
     if due {
-        if fast && wars == 3 {
-            log::info("看门狗：任务栏反复把长条压到后面（贴条和置顶任务栏平级抢层级），准备嵌回任务栏");
-        }
         raise_topmost_front(hwnd);
     }
-}
-
-/// 取一次「改回嵌入任务栏」的申请。真正动手要等冷却过去。
-///
-/// 只在**任务栏反复把长条压到后面**时才会被申请（见 `raise_if_covered`）。
-/// 冷却 2 分钟：万一这台机器「嵌进任务栏 = 画不出来」，失败后退回贴条，
-/// 不会每几秒重建一次窗口（那比闪烁更难看）。
-fn take_repin_request() -> bool {
-    let now = unsafe { GetTickCount64() };
-    let mut s = state().lock().unwrap();
-    if !s.want_repin {
-        return false;
-    }
-    if now.saturating_sub(s.repin_at) < 120_000 {
-        return false;
-    }
-    s.want_repin = false;
-    s.repin_at = now;
-    s.taskbar_wars = 0;
-    s.force_float = false;
-    s.reattach_tried = false;
-    s.layout_sig.clear();
-    true
 }
 
 /// 这一 tick 没被压住：把去抖计数清掉。
@@ -1389,9 +1286,6 @@ fn watchdog(hwnd: HWND) {
                 if changed {
                     log::info("看门狗：长条画面正常");
                 }
-                // 画出来了：清掉「重挂试过了」的标记，下次坏了还能再修一次
-                let mut s = state().lock().unwrap();
-                s.reattach_tried = false;
             }
         }
     }
@@ -1409,26 +1303,12 @@ fn watchdog(hwnd: HWND) {
         //    任务栏，owner 在 z 序上紧邻在它前面是正常结构，不是遮挡（详见
         //    `who_covers` 的注释）。用 z-order 判会让鼠标每次跟任务栏互动都误报一次，
         //    抬 z-order 就闪一下。
-        // 先处理「嵌回任务栏」的申请：贴条和置顶的任务栏是平级窗口，鼠标点
-        // 一下任务栏它就被压下去一次（用户看到的就是闪一下）。嵌回任务栏之后
-        // 是父子关系，任务栏怎么点都压不到自己，才是干净的状态。
-        if take_repin_request() {
-            log::info("看门狗：改回嵌入任务栏再试一次");
-            layout_and_paint();
-        }
         maintain_pin(hwnd);
         // Win10 的长条是任务栏的**子窗口**，z-order 由任务栏管、也压不到任务栏之上，
         // 「被压住」这条判据只在 Win11 的顶层贴条上成立。
         let win11 = crate::taskbar::is_win11();
-        // 已经改走顶层贴条（`force_float`）时和 Win11 完全同构：不是置顶、
-        // 或者被别人压在头上，都算「看不见」，要抬到置顶带最前面。
-        let float = state().lock().unwrap().force_float;
-        let cover = if win11 || float {
-            who_covers(hwnd)
-        } else {
-            None
-        };
-        let lost = if win11 || float {
+        let cover = if win11 { who_covers(hwnd) } else { None };
+        let lost = if win11 {
             !is_topmost(hwnd) || cover.is_some()
         } else {
             covered_by_desktop(hwnd)
@@ -1642,30 +1522,11 @@ fn rebuild() {
         return;
     }
     layout_and_paint();
-    // 改走顶层贴条时，新窗口必须立刻进置顶带的最前面，否则它就排在任务栏后面
-    // —— 位置对、能点，但屏幕上看不见，等于白重建。`reassert` 会按模式补上
-    // 置顶和 `SWP_SHOWWINDOW`。
-    let (floating, fresh) = {
-        let s = state().lock().unwrap();
-        (s.force_float, s.hwnd)
-    };
-    if floating {
-        if let Some(h) = fresh {
-            reassert(h);
-        }
-    }
     // 用户点过「隐藏主界面」的，重建后也别自己冒出来
     if !keep {
         hide();
     }
-    log::info(&format!(
-        "长条窗口已重建（{}）",
-        if state().lock().unwrap().force_float {
-            "顶层贴条"
-        } else {
-            "挂回任务栏"
-        }
-    ));
+    log::info("长条窗口已重建（嵌入任务栏）");
 }
 
 /// 屏幕坐标落在哪个分段上（拖放用）
@@ -2273,14 +2134,11 @@ fn layout_and_paint() {
     // 过渡期（切屏那几秒）**一律不动**这条关系：外壳线程这时正在重排任务栏，
     // `SetParent` / 改 owner 都是跨进程同步调用，一调就可能两边互等 —— 主界面
     // 直接卡死。过渡期只按「现在实际挂在哪儿」摆位，等自愈最后一 tick 再挂回去。
-    let (settling_now, force_float) = {
-        let s = state().lock().unwrap();
-        (s.settling, s.force_float)
-    };
+    let settling_now = state().lock().unwrap().settling;
     if !settling_now {
-        // `force_float`：这条命已经证明「嵌进任务栏 = 画不出来」，改走顶层贴条
-        // （(WS_POPUP + 置顶)，和面板同一种窗口，不受任务栏合成影响）
-        if strip.is_some() && !force_float {
+        // 任务栏模式永远 SetParent 嵌入（Win10）/ owner 贴条（Win11）；
+        // 没有 force_float 那条降级路。过渡期才跳过，避免和外壳互等。
+        if strip.is_some() {
             crate::taskbar::pin(hwnd);
         } else {
             crate::taskbar::unpin(hwnd);
@@ -3001,8 +2859,8 @@ pub fn show() {
     }
     repaint(hwnd);
     // 断言完还是看不见，就别再自欺欺人了：过渡态里外壳可能把这个窗口弄成
-    // 「活着、但 DWM 永远不合成」的僵尸，光重建没用（下一轮又会被塞回任务栏
-    // 当子窗口），得换渲染路径。`recover` 会按病因分派，最坏情况是改顶层贴条。
+    // 「活着、但 DWM 永远不合成」的僵尸 —— 重建一个新的（重新嵌入任务栏，
+    // 等于换了张重定向表面）就会回来，和用户「退出软件重开」是同一件事。
     // 这一步保证托盘里的「显示主界面」**永远**有用，不会点了没反应。
     if unsafe { !IsWindowVisible(hwnd).as_bool() } {
         log::info("托盘显示后长条仍不可见，重建窗口");
@@ -3012,12 +2870,10 @@ pub fn show() {
         // 窗口本身「可见」，只是画面没推上去（远程桌面 / 外壳重排之后常见）。
         // 光看重不看得见永远进不来这个分支，于是点「显示主界面」像没反应。
         log::info(&format!("托盘显示后长条{why}，开始恢复"));
-        // 用户点名要看见它，就别走「先重挂一次任务栏试试」那条要再等一秒多的路：
-        // 把第一级标成已试过，直接进最狠的一级（放弃嵌入 + 重建窗口）——
+        // 用户点名要看见它：直接重建窗口（重新嵌入任务栏）——
         // 那和用户「退出重开」做的是同一件事，是新开一个窗口，画面必然是真画上去的。
         // 光调 `HWND_TOPMOST` / 重推 `UpdateLayeredWindow` 对这种「窗口活着但
         // 永远不合成」的僵尸无效（实测：ULW 返回成功，屏幕上一个像素都不变）。
-        state().lock().unwrap().reattach_tried = true;
         recover(why);
     }
 }
@@ -3045,9 +2901,6 @@ pub fn settling() -> bool {
 /// 等任务栏稳下来再一次性挂回去（见 `on_tick` / `finish_heal`）。
 pub fn on_display_change() {
     DISPLAY_DIRTY.store(true, Ordering::Relaxed);
-    // 换了分辨率 / 缩放 / 插拔显示器：任务栏那边也重排过了，值得再试一次
-    // 「正常嵌进任务栏」。失败的话看门狗 5 秒内会重新判定并退回顶层贴条。
-    state().lock().unwrap().force_float = false;
 }
 
 /// 托盘菜单「隐藏主界面」：收起长条，并告诉看门狗别再把它拽回来。
@@ -3217,13 +3070,7 @@ fn finish_heal(hwnd: HWND) {
         rebuild_with_backoff();
         return;
     }
-    // 过渡期里很可能因为「分层内容没合成」临时摘出了任务栏（`force_float`，
-    // 见 `recover_by_float`）。过渡结束必须再给「正常嵌进任务栏」一次机会：
-    // 贴着任务栏的贴条和置顶的任务栏平级，鼠标每点一下任务栏它就要被抬一次，
-    // 屏幕上就是「主界面闪一下」。嵌进去才是父子关系，任务栏怎么点都压不到它。
-    // 真嵌不进去也不怕：看门狗 5 秒后的体检会再退回贴条。
-    state().lock().unwrap().force_float = false;
-    // 这一次的重排会真正重新 pin / unpin
+    // 过渡期只摆位、不碰任务栏关系；过渡结束这一次重排会真正 pin 嵌回任务栏。
     layout_and_paint();
     reassert(hwnd);
     // **真的重挂一次**。v1.0.8 是每轮重排都无条件 `SetParent`，v1.0.9 之后
