@@ -130,3 +130,38 @@ macro_rules! log {
         $crate::log::info(&format!($($arg)*))
     };
 }
+
+// ── panic 现场记录 ───────────────────────────────────────────────────────────
+// GUI 程序（windows_subsystem = "windows"）没有控制台，panic 默认的 stderr 输出
+// 落在虚空里，进程直接以错误码消失，日志却断在半空、查不到原因（2026-12-10
+// 切双屏退出那次就是这样）。这里装一个 hook，把 panic 的消息 / 位置 / 调用栈
+// 写进一个**独立**文件。
+//
+// 刻意不经过 log::info：panic 有可能就是某个 Mutex 中毒（持锁线程先 panic）后
+// 别处 `lock().unwrap()` 引起的，走同一把锁只会二次 panic、什么也写不下来。
+// 整个 hook 全程不用 unwrap / 不拿锁，最坏情况只是文件没写成，绝不让情况变糟。
+static PANIC_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn install_panic_hook(log_path: &Path) {
+    let _ = PANIC_LOG.set(log_path.with_extension("panic.log"));
+    std::panic::set_hook(Box::new(|info| {
+        let Some(path) = PANIC_LOG.get() else { return };
+        let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("(non-string panic payload)");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let bt = std::backtrace::Backtrace::force_capture();
+        let _ = writeln!(f, "[{}] PANIC at {}: {}", stamp(), loc, msg);
+        let _ = writeln!(f, "call stack:\n{bt}");
+        let _ = f.flush();
+    }));
+}
