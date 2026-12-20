@@ -7,8 +7,8 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::ImageFormat;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{FreeLibrary, COLORREF, HANDLE, HMODULE, RECT, TRUE};
@@ -38,9 +38,58 @@ use crate::util::wide;
 
 static CACHE: Mutex<Option<HashMap<String, Option<IconBmp>>>> = Mutex::new(None);
 
+/// 正在后台补载的图标 key，避免同一个图标被重复排队/重复提取
+static PENDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn cache_key(path: &Path, size: i32) -> String {
+    format!("{}|{}", path.to_string_lossy().to_ascii_lowercase(), size)
+}
+
+/// 只查缓存，**不**触发提取：面板/列表先在 UI 线程用已有缓存渲染，
+/// 缺的交给 [`warm_async`] 后台补，避免首次展开时同步抽 15~21 个图标把 UI 冻住。
+pub fn cached_bmp(path: &Path, size: i32) -> Option<IconBmp> {
+    let key = cache_key(path, size);
+    let guard = CACHE.lock().unwrap();
+    guard.as_ref().and_then(|map| map.get(&key)).cloned().flatten()
+}
+
+/// 把缺失的图标丢后台线程补载；加载完成后通知当前打开的面板补图标重画。
+///
+/// 同一 key 已经在缓存里或已在排队就跳过（启动预热和首次开面板可能同时要同一批）。
+/// 失败的图标不缓存（沿用原逻辑，下次有机会再试）。
+pub fn warm_async(paths: &[PathBuf], size: i32) {
+    let mut todo: Vec<(String, PathBuf)> = Vec::new();
+    {
+        let cache = CACHE.lock().unwrap();
+        let mut pending = PENDING.lock().unwrap();
+        let set = pending.get_or_insert_with(HashSet::new);
+        for p in paths {
+            let key = cache_key(p, size);
+            if cache.as_ref().map(|m| m.contains_key(&key)).unwrap_or(false) {
+                continue;
+            }
+            if set.insert(key.clone()) {
+                todo.push((key, p.clone()));
+            }
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (key, p) in todo {
+            let _ = icon_bmp(&p, size);
+            if let Some(set) = PENDING.lock().unwrap().as_mut() {
+                set.remove(&key);
+            }
+        }
+        crate::panel::notify_icons_loaded();
+    });
+}
+
 /// 取一个路径的图标位图。重复调用走缓存，不再问 shell。
 pub fn icon_bmp(path: &Path, size: i32) -> Option<IconBmp> {
-    let key = format!("{}|{}", path.to_string_lossy().to_ascii_lowercase(), size);
+    let key = cache_key(path, size);
     {
         let guard = CACHE.lock().unwrap();
         if let Some(map) = guard.as_ref() {
