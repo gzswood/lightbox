@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetDC, GetPixel, PAINTSTRUCT, ReleaseDC, CLR_INVALID,
 };
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
     GetCursorPos, GetDesktopWindow,
     GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, WindowFromPoint,
@@ -66,10 +66,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_WATCHDOG: usize = 1;
 const WATCHDOG_MS: u32 = 200;
 
-/// 悬停打开面板的定时器 id 与延迟（毫秒）。
+/// 悬停切盒的定时器 id 与停留时长（毫秒）。
 ///
-/// 不能一进盒子就弹：鼠标扫过长条时会一路弹一串面板。停够这个时间才弹，
-/// 移开就撤掉计时 —— 这才是「悬停」而不是「路过」。
+/// 指针进入某个分段后停够 `HOVER_DWELL_MS` 才展开那个盒子；快速划过沿途分段
+/// 不逐个开窗（和菜单栏手感一致）。以前挂在 200ms 看门狗拍子上：落在两拍之间
+/// 就要白等最多 200ms（实测时快时慢），现在由 `WM_MOUSEMOVE` 单独排一个 80ms
+/// 单次计时器，看门狗只做兜底。
+const TIMER_HOVER: usize = 2;
+const HOVER_DWELL_MS: u32 = 80;
 
 /// 自己给自己投递的「把长条重新摆正」消息（WM_APP + 1）
 const WM_APP_REASSERT: u32 = 0x8000 + 1;
@@ -188,6 +192,10 @@ fn heal_ladder() {
                 log::info("显示变化自愈：屏幕像素采不到，无法判定，保持现状");
                 state().lock().unwrap().heal_stage = 0;
             }
+            Verdict::Locked => {
+                log::info("显示变化自愈：长条被锁屏覆盖，无法判定，保持现状");
+                state().lock().unwrap().heal_stage = 0;
+            }
         },
         3 => {
             log::info(&format!("显示变化自愈：重建两次后现场 {}", describe(hwnd)));
@@ -253,6 +261,8 @@ struct BarState {
     visible: usize,
     /// 悬停在哪
     hover: Option<Hover>,
+    /// 指针进入当前分段的时刻（毫秒，`GetTickCount64`）；0 = 没在悬停计时
+    hover_since: u64,
     /// 鼠标左键是不是还按着
     pressed: bool,
     /// 按下之后有没有移动过（移动过 = 拖动，不是点击）
@@ -362,6 +372,7 @@ fn state() -> &'static Mutex<BarState> {
             scroll: 0,
             visible: 1,
             hover: None,
+            hover_since: 0,
             pressed: false,
             drag_moved: false,
             press_screen: POINT::default(),
@@ -524,7 +535,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_TIMER => {
             match wp.0 {
-                TIMER_WATCHDOG => watchdog(hwnd),
+                TIMER_HOVER => {
+                    // 80ms 悬停单次计时到点：先停掉，再按真实停留时长复核；
+                    // 系统计时器偶尔提前几毫秒到，就按剩余时间补排一次
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+                    }
+                    let remain = {
+                        let s = state().lock().unwrap();
+                        if !crate::panel::hover_mode() || s.hover_since == 0 {
+                            0
+                        } else {
+                            let elapsed =
+                                unsafe { GetTickCount64() }.saturating_sub(s.hover_since) as u32;
+                            HOVER_DWELL_MS.saturating_sub(elapsed)
+                        }
+                    };
+                    if remain == 0 {
+                        hover_trigger_check();
+                    } else if crate::panel::hover_mode() {
+                        unsafe {
+                            SetTimer(Some(hwnd), TIMER_HOVER, remain, None);
+                        }
+                    }
+                }
+                TIMER_WATCHDOG => {
+                    // 悬停切盒兜底（正常已由 TIMER_HOVER 在 80ms 时触发）
+                    hover_trigger_check();
+                    watchdog(hwnd);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -546,6 +585,55 @@ fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// 窗口所属进程的可执行文件名（不带路径，如 `LockApp.exe`）。查不到返回 None。
+fn process_name(hwnd: HWND) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        if ok.is_err() || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+    }
+}
+
+/// 窗口是不是锁屏界面（锁屏盖在长条上是正常现象，不能当故障反复恢复）。
+///
+/// 锁屏时屏幕命中会拿到锁屏自己的全屏窗口：
+///  · `LockScreenBackstopFrame` —— 锁屏背景回退层（Win10/11 锁屏期间）；
+///  · `Windows.UI.Core.CoreWindow` —— 仅限锁屏宿主 `LockApp.exe` 的窗口
+///    （锁屏切换动画期间出现；别的 UWP 应用也是这个类，不能一概算锁屏）。
+fn is_lock_screen_cover(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let cls = class_of(hwnd);
+    if cls == "LockScreenBackstopFrame" {
+        return true;
+    }
+    if cls == "Windows.UI.Core.CoreWindow" {
+        return process_name(hwnd)
+            .map(|n| n.eq_ignore_ascii_case("LockApp.exe"))
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// 这个窗口是不是「桌面」本身（Progman / WorkerW）。
@@ -872,6 +960,8 @@ enum Verdict {
     Bad(&'static str),
     /// 判断不了：屏幕像素采样没拿到
     Unknown,
+    /// 锁屏界面盖着：锁屏期间本来看不见长条，不算故障，不恢复
+    Locked,
 }
 
 fn painted_but_invisible(hwnd: HWND) -> Verdict {
@@ -911,6 +1001,13 @@ fn painted_but_invisible(hwnd: HWND) -> Verdict {
     if at != hwnd {
         if is_taskbar_window(at) {
             return Verdict::Bad("掉到任务栏后面");
+        }
+        // 锁屏界面盖在最上面是正常状态：锁屏本来就该遮住整个桌面，
+        // 当成「被别的窗口盖住」去反复抬/重画没有意义（也压不过锁屏），
+        // 2026-12-19 日志里 99%（10,980 / 11,076）的恢复循环都是这么来的。
+        // 解锁后命中回到长条自己，下一拍自动恢复监测。
+        if is_lock_screen_cover(at) {
+            return Verdict::Locked;
         }
         // 自己的面板 / 改名窗 / 提示框压着，正常
         if is_own_process(at) {
@@ -971,7 +1068,10 @@ fn painted_but_invisible(hwnd: HWND) -> Verdict {
 }
 
 /// 按病因分派恢复动作（便宜的先试，实在不行才换渲染路径）。
-fn recover(why: &str) {
+///
+/// `quiet`：同一病因连续重试时不再重复记日志（动作照旧做），
+/// 真实被长期置顶窗口遮罩时不让日志每 5 秒刷两条。
+fn recover(why: &str, quiet: bool) {
     match why {
         // 样式丢了：`ensure_layered` + 重推一次画面就能好，不用动别的
         "丢了分层窗口样式" => {
@@ -993,10 +1093,12 @@ fn recover(why: &str) {
             // guard 会活到整个 if let 结束，块内再锁一次就死锁。
             let hwnd = state().lock().unwrap().hwnd;
             if let Some(h) = hwnd {
-                let name = who_covers(h)
-                    .map(|c| format!("{:?}（{}）", c, class_of(c)))
-                    .unwrap_or_else(|| "未知窗口".into());
-                log::info(&format!("长条被 {name} 盖住：抬到置顶带最前"));
+                if !quiet {
+                    let name = who_covers(h)
+                        .map(|c| format!("{:?}（{}）", c, class_of(c)))
+                        .unwrap_or_else(|| "未知窗口".into());
+                    log::info(&format!("长条被 {name} 盖住：抬到置顶带最前"));
+                }
                 raise_topmost_front(h);
                 repaint(h);
             }
@@ -1094,6 +1196,11 @@ fn who_covers(hwnd: HWND) -> Option<HWND> {
     };
     let hit = unsafe { WindowFromPoint(pt) };
     if hit.0.is_null() || hit == hwnd {
+        return None;
+    }
+    // 锁屏界面盖在最上面是正常状态：锁屏期间不要抬、也不要去抢（压不过锁屏），
+    // 解锁后命中自然回到长条自己。`painted_but_invisible` 里也有同样的豁免。
+    if is_lock_screen_cover(hit) {
         return None;
     }
     // 命中自己的子窗口 / 被系统套的一层壳，也算自己
@@ -1258,6 +1365,7 @@ fn watchdog(hwnd: HWND) {
         let key = match &verdict {
             Verdict::Ok => "ok".to_string(),
             Verdict::Unknown => "unknown".to_string(),
+            Verdict::Locked => "locked".to_string(),
             Verdict::Bad(why) => format!("bad:{why}"),
         };
         let changed = {
@@ -1272,8 +1380,13 @@ fn watchdog(hwnd: HWND) {
                     log::info(&format!("看门狗：长条{why}，现场 {}", describe(hwnd)));
                 }
                 if zombie_rebuild_due() {
-                    log::info(&format!("看门狗：长条{why}，开始恢复"));
-                    recover(why);
+                    // 同一原因连续重试时只在结论翻转那次记“开始恢复”，
+                    // 免得被一个长期存在的置顶遮罩把日志刷满；恢复动作照旧执行。
+                    if changed || why != "被别的窗口盖住" {
+                        log::info(&format!("看门狗：长条{why}，开始恢复"));
+                    }
+                    let quiet = !changed && why == "被别的窗口盖住";
+                    recover(why, quiet);
                     return;
                 }
             }
@@ -1285,6 +1398,12 @@ fn watchdog(hwnd: HWND) {
             Verdict::Ok => {
                 if changed {
                     log::info("看门狗：长条画面正常");
+                }
+            }
+            Verdict::Locked => {
+                // 锁屏期间安静等着，不抬、不重画、不写重复日志；解锁后下一拍自动回到 Ok
+                if changed {
+                    log::info("看门狗：长条被锁屏覆盖，锁屏期间暂停恢复");
                 }
             }
         }
@@ -2578,11 +2697,18 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     let rel = hover_at(x, y);
-    let changed = {
+    let now = unsafe { GetTickCount64() };
+    let (changed, due) = {
         let mut s = state().lock().unwrap();
         let c = s.hover != rel;
-        s.hover = rel;
-        c
+        if c {
+            s.hover = rel;
+            s.hover_since = if rel.is_some() { now } else { 0 };
+        }
+        let due = rel.is_some()
+            && s.hover_since != 0
+            && now.saturating_sub(s.hover_since) >= HOVER_DWELL_MS as u64;
+        (c, due)
     };
     if changed {
         unsafe {
@@ -2591,13 +2717,96 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             );
         }
         repaint(hwnd);
+        // 悬停触发模式：进入新分段后 80ms 还在就展开它，离开分段立刻取消计时
+        unsafe {
+            if rel.is_some() && crate::panel::hover_mode() {
+                SetTimer(Some(hwnd), TIMER_HOVER, HOVER_DWELL_MS, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+            }
+        }
+    }
+    // 连续鼠标移动可能把 WM_TIMER 挤后：停够时长就直接判一次（幂等，已开着会直接返回）
+    if due && crate::panel::hover_mode() {
+        hover_trigger_check();
     }
 }
 
-/// 鼠标离开长条：把悬停高亮清掉
+/// 菜单栏式的悬停切盒：面板开着（悬停触发模式）时，鼠标停在长条上的某个
+/// 分段满 `HOVER_DWELL_MS` 就自动展开那个盒子。
+///
+/// `WM_MOUSEMOVE` 排 `TIMER_HOVER` 单次计时器，看门狗每 200ms 也调一次兜底。
+/// 内部按 `hover_since` 复核停留时长，重复调用是幂等的；展开后（或发现该盒
+/// 已开着）把 `hover_since` 清 0，后续 mousemove 不再反复判定。
+/// 面板自己关掉（点外部 / ESC / 再点同一盒 / 启动图标 / ✕）会退出这个模式。
+fn hover_trigger_check() {
+    if !crate::panel::hover_mode() {
+        return;
+    }
+    // 菜单 / 系统弹窗 / 改名窗 / 设置页开着，或者面板里正在拖动图标：先不切
+    if crate::menu::is_open()
+        || crate::dialog::is_open()
+        || crate::rename::is_open()
+        || crate::settings::is_open()
+        || crate::panel::drag_active()
+    {
+        return;
+    }
+    let (since, hwnd, pressed, keep) = {
+        let s = state().lock().unwrap();
+        (s.hover_since, s.hwnd, s.pressed, s.keep)
+    };
+    let Some(h) = hwnd else { return };
+    if pressed || !keep || since == 0 {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    if now.saturating_sub(since) < HOVER_DWELL_MS as u64 {
+        return;
+    }
+    let cur = cursor_pos();
+    let (x, y) = {
+        let s = state().lock().unwrap();
+        (cur.x - s.origin.x, cur.y - s.origin.y)
+    };
+    // 鼠标得真的停在长条上（Dock 模式没勾置顶时可能被别的窗口盖住）
+    if unsafe { WindowFromPoint(cur) } != h {
+        return;
+    }
+    let Some(i) = seg_at(x, y) else { return };
+    // 以 mousemove 记下的悬停分段为准：指针刚挪到新分段、对应消息还没来得及
+    // 处理时，别拿旧分段的计时时刻把新分段提前展开（那条消息会重新起算）。
+    // 同时看这个盒子是不是已经开着：开着就不动（再调 open_panel 会被当成
+    // 「再点一次」关掉）。
+    let (tracked, same) = {
+        let s = state().lock().unwrap();
+        let same = match s.segs.get(i) {
+            Some(g) => crate::panel::is_open_for(&g.id),
+            None => true,
+        };
+        (s.hover == Some(Hover::Seg(i)), same)
+    };
+    if !tracked {
+        return;
+    }
+    if same {
+        state().lock().unwrap().hover_since = 0;
+        return;
+    }
+    log::info(&format!("悬停展开：长条分段 {i}"));
+    open_panel(i);
+    // 这次悬停已处理完；换分段时 on_mouse_move 会重新记时刻
+    state().lock().unwrap().hover_since = 0;
+}
+
+/// 鼠标离开长条：把悬停高亮清掉，并取消待触发的悬停计时
 fn on_mouse_leave(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+    }
     let changed = {
         let mut s = state().lock().unwrap();
+        s.hover_since = 0;
         s.hover.take().is_some()
     };
     if changed {
@@ -2622,12 +2831,15 @@ fn on_mouse_down() {
     s.drag_moved = false;
     s.press_screen = cur;
     s.press_origin = s.origin;
+    // 按下期间不做悬停切盒
+    s.hover_since = 0;
+    let h = s.hwnd;
     drop(s);
-    // 抓住鼠标：拖到长条外面去也能收到松手
-    let h = { state().lock().unwrap().hwnd };
+    // 抓住鼠标：拖到长条外面去也能收到松手；顺手取消循环计时
     if let Some(h) = h {
         unsafe {
             let _ = SetCapture(h);
+            let _ = KillTimer(Some(h), TIMER_HOVER);
         }
     }
 }
@@ -2874,7 +3086,7 @@ pub fn show() {
         // 那和用户「退出重开」做的是同一件事，是新开一个窗口，画面必然是真画上去的。
         // 光调 `HWND_TOPMOST` / 重推 `UpdateLayeredWindow` 对这种「窗口活着但
         // 永远不合成」的僵尸无效（实测：ULW 返回成功，屏幕上一个像素都不变）。
-        recover(why);
+        recover(why, false);
     }
 }
 

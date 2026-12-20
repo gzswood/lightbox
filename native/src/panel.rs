@@ -40,10 +40,33 @@ const CLASS_NAME: &str = "LightBoxPanel";
 
 /// 面板收到「用户点了外面」的通知
 const WM_CLICK_OUTSIDE: u32 = 0x8100;
+/// 后台图标补载完成：把新到的图标补进当前面板并重画
+const WM_APP_ICONS: u32 = 0x8000 + 3;
 
 /// 面板自己发起的拖出（拖回桌面）正在进行。
 /// 这期间用户是在面板外松手的，不能当成「点了面板外面」。
 static OUT_DRAG: AtomicBool = AtomicBool::new(false);
+
+/// 悬停触发模式（菜单栏式的切盒）：
+/// 点开某个盒子后面板开着，这时鼠标悬停到长条上别的分段就直接展开那个盒子。
+/// 面板一关（点外部 / ESC / 再点同一个盒子 / 启动图标 / ✕）就退出，回到
+/// 「必须点击才展开」的状态。由 `open` / `close` 维护，和面板是否开着同生命周期。
+static HOVER_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 悬停触发模式开着吗（面板开着时由长条调用）
+pub fn hover_mode() -> bool {
+    HOVER_MODE.load(Ordering::Relaxed)
+}
+
+/// 面板当前开着吗（不区分是哪个盒子）
+pub fn is_open() -> bool {
+    state().lock().unwrap().hwnd.is_some()
+}
+
+/// 面板里正在拖动（排序 / 拖出）——悬停切盒先让路，别在半路换面板
+pub fn drag_active() -> bool {
+    state().lock().unwrap().drag_mode != DragMode::Idle
+}
 
 // —— 尺寸（设计单位 = 96 DPI 下的逻辑像素，实际按显示器缩放）——
 //
@@ -324,6 +347,12 @@ struct PanelState {
     drop_target: Option<IDropTarget>,
     /// 毛玻璃底图（屏幕快照，糊过的）
     backdrop: Option<IconBmp>,
+    /// 按当前显示尺寸预先缩好的图标（和 `items` 一一对应）。
+    /// 以前每次重绘都在 `draw_cell` 里现做面积平均缩放，悬停/切换时整块面板
+    /// 要反复缩放 15~21 个图标，容易发涩；缓存后只在开面板或尺寸变化时算一次。
+    scaled_icons: Vec<Option<IconBmp>>,
+    /// `scaled_icons` 对应的目标边长（0 = 还没算/需重算）
+    scaled_size: i32,
 }
 
 static PANEL: OnceLock<Mutex<PanelState>> = OnceLock::new();
@@ -361,6 +390,8 @@ fn state() -> &'static Mutex<PanelState> {
             sel: Vec::new(),
             drop_target: None,
             backdrop: None,
+            scaled_icons: Vec::new(),
+            scaled_size: 0,
         })
     })
 }
@@ -648,48 +679,38 @@ fn select_all() {
     }
 }
 
-/// 低级键盘钩子：接 Ctrl+A（全选）和 Esc（先清选择，再关面板）。
+/// 低级键盘钩子：接 Ctrl+A（全选）和 Esc（关面板）。
 ///
 /// 面板是 WS_EX_NOACTIVATE 的，永远拿不到键盘焦点，WM_KEYDOWN 里收不到这些键
-/// （旧版是 WebView，窗口有焦点才收得到）。改用全局钩子，但只在**鼠标指针就停在
-/// 面板上**时才接管 —— 否则用户在别的程序里按 Ctrl+A 会被我们抢走，
-/// 那比没有这个功能还糟。
+/// （旧版是 WebView，窗口有焦点才收得到）。改用全局钩子。
+///
+/// ESC 不要求鼠标停在面板上：点长条展开盒子时鼠标还在长条上，以前那个
+/// `cursor_in_panel` 判断让 ESC 看起来完全没反应。只要面板开着，按 ESC
+/// 就把面板收起（同时退出悬停触发模式）。改名窗 / 系统弹窗 / 菜单开着时
+/// 键盘归它们处理，这里放行。
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && (wp.0 as u32) == WM_KEYDOWN {
         // 改名窗开着的时候键盘归它：Esc 是「撤销改名」，不是「关面板」
-        if crate::rename::is_open() {
+        // 系统弹窗 / 菜单 / 设置页开着同理（Esc 是取消它们的）
+        if crate::rename::is_open()
+            || crate::dialog::is_open()
+            || crate::menu::is_open()
+            || crate::settings::is_open()
+        {
             return CallNextHookEx(None, code, wp, lp);
         }
-        // 系统弹窗开着：Esc 是「取消弹窗」，Ctrl+A 也是弹窗里的事
-        if crate::dialog::is_open() {
-            return CallNextHookEx(None, code, wp, lp);
+        let ks = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if ks.vkCode == VK_ESCAPE.0 as u32 && is_open() {
+            // 收掉全部盒子弹窗（当前只存在一个面板窗口），并随之退出悬停模式
+            close();
+            // 吃掉这个键：不然前台程序也会收到，在那边也按一次 ESC
+            return LRESULT(1);
         }
-        if cursor_in_panel() {
-            let ks = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-            if ks.vkCode == VK_A.0 as u32 && ctrl_down() {
-                select_all();
-                // 吃掉这个键：不然前台的程序也会收到，在那边也选一遍
-                return LRESULT(1);
-            }
-            if ks.vkCode == VK_ESCAPE.0 as u32 {
-                // 和资源管理器一致：有选中先取消选择，再按一次才关面板
-                let cleared = {
-                    let mut s = state().lock().unwrap();
-                    let had = !s.sel.is_empty();
-                    s.sel.clear();
-                    had
-                };
-                if cleared {
-                    // 锁先放开再重画（同 refresh_head：临时守卫会活到语句结束）
-                    let h = { state().lock().unwrap().hwnd };
-                    if let Some(h) = h {
-                        repaint(h);
-                    }
-                } else {
-                    close();
-                }
-                return LRESULT(1);
-            }
+        // Ctrl+A 只在鼠标停在面板上时接管 —— 否则用户在别的程序里按 Ctrl+A
+        // 会被我们抢走，那比没有这个功能还糟。
+        if cursor_in_panel() && ks.vkCode == VK_A.0 as u32 && ctrl_down() {
+            select_all();
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wp, lp)
@@ -728,6 +749,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if wp.0 == 0x1b {
                 close();
             }
+            LRESULT(0)
+        }
+        WM_APP_ICONS => {
+            refresh_item_icons(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -986,6 +1011,9 @@ fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
                         s.box_id.clone(),
                         s.items.iter().map(|it| it.file.clone()).collect(),
                     ));
+                    // items 下标变了：缩放图标按下标对应，得跟着作废
+                    s.scaled_icons.clear();
+                    s.scaled_size = 0;
                 }
                 s.drag_mode = DragMode::Idle;
                 s.press_idx = None;
@@ -1073,14 +1101,16 @@ fn on_right_click(x: i32, y: i32) {
 /// 屏幕边 —— 面板以它为中心展开，并优先出现在长条**外侧**（横条朝上、竖条朝侧），
 /// 那里放不下才翻到另一边，两边都不许盖住长条本身。
 pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge>) {
+    let t0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     let cfg = app().cfg.lock().unwrap().clone();
     let Some(b) = cfg.boxes.iter().find(|b| b.id == box_id) else {
         log::info(&format!("panel::open: 找不到盒子 id={box_id}"));
         return;
     };
     let items = config::list_items(&b.id, &b.order);
+    let missing = items.iter().filter(|it| it.icon.is_none()).count();
 
-    // 已经开着同一个盒子 → 收起来
+    // 已经开着同一个盒子 → 收起来（走公开 close：顺带退出悬停触发模式）
     {
         let s = state().lock().unwrap();
         if s.hwnd.is_some() && s.box_id == box_id {
@@ -1089,7 +1119,9 @@ pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge
             return;
         }
     }
-    close();
+    // 切换到另一个盒子：只换面板窗口，**不**清悬停触发模式 ——
+    // 悬停切盒 / 点别的盒子连续切换都靠它保持开着；真正关闭走公开 close()。
+    close_inner();
 
     let n = items.len();
     let anchor = POINT {
@@ -1105,6 +1137,7 @@ pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge
     let hwnd = match create_window() {
         Ok(h) => h,
         Err(e) => {
+            HOVER_MODE.store(false, Ordering::Relaxed);
             log::info(&format!("创建面板窗口失败：{e}"));
             return;
         }
@@ -1140,6 +1173,9 @@ pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge
         s.drag_mode = DragMode::Idle;
         s.batch.clear();
         s.backdrop = backdrop;
+        // 换了盒子/重算尺寸：缩放图标缓存作废
+        s.scaled_icons.clear();
+        s.scaled_size = 0;
     }
     unsafe {
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
@@ -1160,10 +1196,15 @@ pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge
     // 面板也是放置目标：把桌面上的图标拖进来就收进这个盒子
     let dt = crate::dnd::register_drop_target(hwnd, crate::dnd::DropMode::Panel);
     state().lock().unwrap().drop_target = dt;
-    log::info(&format!(
-        "面板就绪：{win_w}x{win_h} @ ({x},{y})，{n} 个图标"
-    ));
+    // 面板就绪 → 进入悬停触发模式：此后鼠标在长条上悬停到别的分段就直接展开它
+    HOVER_MODE.store(true, Ordering::Relaxed);
     repaint(hwnd);
+    let ms = unsafe {
+        windows::Win32::System::SystemInformation::GetTickCount64().saturating_sub(t0)
+    };
+    log::info(&format!(
+        "面板就绪：{win_w}x{win_h} @ ({x},{y})，{n} 个图标（打开 {ms}ms，缺图 {missing}）"
+    ));
 }
 
 fn create_window() -> Result<HWND, String> {
@@ -1196,8 +1237,14 @@ fn create_window() -> Result<HWND, String> {
     }
 }
 
-/// 关掉面板
+/// 关掉面板（并退出悬停触发模式）
 pub fn close() {
+    HOVER_MODE.store(false, Ordering::Relaxed);
+    close_inner();
+}
+
+/// 只换/关面板窗口，不动悬停触发模式（`open` 切换盒子时用）
+fn close_inner() {
     let (hwnd, hook, kb_hook, dt) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
@@ -1327,7 +1374,24 @@ pub fn refresh_head() {
     }
 }
 
+/// 按当前显示尺寸缩好的图标快照（带缓存；items / 尺寸 / 图标变化时重算）
+fn scaled_icons_snapshot() -> Vec<Option<IconBmp>> {
+    let size = icon_size();
+    let mut s = state().lock().unwrap();
+    if s.scaled_size != size || s.scaled_icons.len() != s.items.len() {
+        s.scaled_icons = s
+            .items
+            .iter()
+            .map(|it| it.icon.as_ref().map(|img| fit(img, size)))
+            .collect();
+        s.scaled_size = size;
+    }
+    s.scaled_icons.clone()
+}
+
 fn repaint(hwnd: HWND) {
+    // 按当前显示尺寸预先缩好的图标（缓存；重绘时不再逐个做面积平均缩放）
+    let scaled = scaled_icons_snapshot();
     let (w, h, items, cols, hover, sel, sort, marquee, drag, box_id, head_hover) = {
         let s = state().lock().unwrap();
         (
@@ -1433,7 +1497,16 @@ fn repaint(hwnd: HWND) {
         let (cx, cy) = cell_origin(final_slot, cols);
         let selected = sel.contains(&i);
         let hovered = hover == Some(i) && sort.is_none();
-        draw_cell(&mut canvas, it, cx, cy, selected, hovered, fg);
+        draw_cell(
+            &mut canvas,
+            it,
+            scaled.get(i).and_then(|o| o.as_ref()),
+            cx,
+            cy,
+            selected,
+            hovered,
+            fg,
+        );
         slot += 1;
     }
 
@@ -1442,7 +1515,16 @@ fn repaint(hwnd: HWND) {
         for &b in &batch {
             if let Some(it) = items.get(b) {
                 let (cx, cy) = cell_origin(b, cols);
-                draw_cell(&mut canvas, it, cx + t.dx, cy + t.dy, true, false, fg);
+                draw_cell(
+                    &mut canvas,
+                    it,
+                    scaled.get(b).and_then(|o| o.as_ref()),
+                    cx + t.dx,
+                    cy + t.dy,
+                    true,
+                    false,
+                    fg,
+                );
             }
         }
         // 落点提示：把要落进去的那几格点亮（同样按底板反色，浅底不会看不见）
@@ -1682,10 +1764,11 @@ fn draw_empty_hint(canvas: &mut Canvas, w: i32, h: i32, muted: (u8, u8, u8)) {
     let _ = h;
 }
 
-/// 画一个格子（图标 + 名字）
+/// 画一个格子（图标 + 名字）；`icon` 是已按面板尺寸缩好的位图
 fn draw_cell(
     canvas: &mut Canvas,
     it: &Item,
+    icon: Option<&IconBmp>,
     cx: i32,
     cy: i32,
     selected: bool,
@@ -1702,9 +1785,8 @@ fn draw_cell(
     let size = icon_size();
     let icon_x = cx + (cell_w() - size) / 2;
     let icon_y = cy + px(D_CELL_PAD);
-    if let Some(img) = &it.icon {
-        let tmp = fit(img, size);
-        canvas.blend_icon(icon_x + (size - tmp.w) / 2, icon_y, &tmp);
+    if let Some(img) = icon {
+        canvas.blend_icon(icon_x + (size - img.w) / 2, icon_y, img);
     }
     // 名字：最多折两行，第三行开始用省略号收掉。
     // 行高和字距都按旧版 CSS 来，图标那一行的 y 不动 —— 只占一行的名字和
@@ -1820,6 +1902,64 @@ fn fit(src: &IconBmp, size: i32) -> IconBmp {
 /// 面板窗口句柄（右键菜单里开改名窗要拿它当 owner）
 pub fn hwnd() -> Option<HWND> {
     state().lock().unwrap().hwnd
+}
+
+/// 后台图标补载完成：通知当前面板把缓存里的新图标补进 items 并重画
+/// （面板没开着就什么都不做，图标已在缓存里，下次打开直接命中）
+pub fn notify_icons_loaded() {
+    let h = state().lock().unwrap().hwnd;
+    if let Some(h) = h {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_ICONS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 收到后台通知：把面板里仍然缺的图标从缓存补上（还缺 = 没加载完或提取失败）
+fn refresh_item_icons(hwnd: HWND) {
+    let changed = {
+        let mut s = state().lock().unwrap();
+        let mut changed = false;
+        for it in s.items.iter_mut() {
+            if it.icon.is_none() {
+                if let Some(ic) = crate::icons::cached_bmp(std::path::Path::new(&it.path), 64) {
+                    it.icon = Some(ic);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            // 图标变了：按显示尺寸缩好的缓存作废，重画时重算
+            s.scaled_icons.clear();
+            s.scaled_size = 0;
+        }
+        changed
+    };
+    if changed {
+        repaint(hwnd);
+    }
+}
+
+/// 启动后后台预热所有收纳盒的图标缓存（64px）。
+///
+/// 首次展开某个盒子时原本要在 UI 线程上同步抽 15~21 个 .lnk 的图标
+/// （解析快捷方式 → 映射目标 exe → 读图标资源 → 解码 PNG → 缩放），冷启动
+/// 一次能卡几百毫秒、鼠标都冻住。这里提前在后台线程逐个盒子预扫描，
+/// 真正点开时基本都命中缓存；还没好的由 `list_items` 的异步补载兜底。
+pub fn preload_icons() {
+    let jobs: Vec<(String, Vec<String>)> = {
+        let g = app().cfg.lock().unwrap();
+        g.boxes.iter().map(|b| (b.id.clone(), b.order.clone())).collect()
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for (id, order) in jobs {
+            // list_items 条目只查缓存，缺的自动排进后台补载
+            let _ = config::list_items(&id, &order);
+        }
+    });
 }
 
 /// 面板临时退出置顶后，等一个「用户回到面板」的时机再抬回去
@@ -1968,6 +2108,8 @@ pub fn reload() {
         s.sort = None;
         s.marquee = None;
         s.hover = None;
+        s.scaled_icons.clear();
+        s.scaled_size = 0;
     }
     unsafe {
         let _ = SetWindowPos(

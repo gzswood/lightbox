@@ -629,8 +629,11 @@ fn to_item(p: &Path) -> Item {
         file: p.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string(),
         path: p.to_string_lossy().to_string(),
         // 64 像素：面板上的图标边长是 48 逻辑像素（100% 缩放），
-        // 抽大一点才经得起放大不会糊
-        icon: icons::icon_bmp(p, 64),
+        // 抽大一点才经得起放大不会糊。
+        // 这里只查缓存，不在 UI 线程上同步抽图标 —— 首次冷启动每个 .lnk 都要
+        // 读目标 exe 资源、解 PNG、缩放，15~21 个一起做能卡住几百毫秒。
+        // 缺的由 list_items 末尾统一丢后台补载，完成后再通知面板重画。
+        icon: icons::cached_bmp(p, 64),
     }
 }
 
@@ -653,6 +656,15 @@ pub fn list_items(id: &str, order: &[String]) -> Vec<Item> {
     items.sort_by(|a, b| {
         rank(&a.file).cmp(&rank(&b.file)).then_with(|| crate::collate::cmp_name(&a.name, &b.name))
     });
+    // 缺图标的丢后台补载（同一批只排一次）；加载完 panel::notify_icons_loaded 会刷新
+    let missing: Vec<std::path::PathBuf> = items
+        .iter()
+        .filter(|it| it.icon.is_none())
+        .map(|it| std::path::PathBuf::from(&it.path))
+        .collect();
+    if !missing.is_empty() {
+        icons::warm_async(&missing, 64);
+    }
     items
 }
 
