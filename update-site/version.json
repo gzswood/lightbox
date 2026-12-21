@@ -1,12 +1,12 @@
 {
-  "latest": "1.0.15",
-  "date": "2026-12-09",
+  "latest": "1.0.16",
+  "date": "2026-12-21",
   "notes": [
-    "修复 偶发任务栏模式下主界面闪烁",
-    "新增 图标操作增加确认对话框"
+    "新增 点击展开收纳盒后，触发鼠标悬停到其他收纳盒即自动展开的功能，点击外部区域或按 ESC 退出；",
+    "优化 修复一些小问题。"
   ],
-  "download": "https://gitee.com/gathon/lightbox/releases/download/v1.0.15/lightbox-1.0.15.exe",
+  "download": "https://gitee.com/gathon/lightbox/releases/download/v1.0.16/lightbox-1.0.16.exe",
   "page": "https://gitee.com/gathon/lightbox/releases",
-  "sha256": "9c0a210a63673933c4e40411a664f0b61b0504f9952b97c27aaf284616668b23",
-  "size": 1459200
+  "sha256": "d56c43c755954119eebd83d7b61dd410fe537faa9b7a535bcc5996461a02e5e7",
+  "size": 1494528
 }
