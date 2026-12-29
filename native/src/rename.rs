@@ -107,6 +107,10 @@ struct RenameState {
 
 static STATE: OnceLock<Mutex<RenameState>> = OnceLock::new();
 
+/// 改名窗是否开着（原子量）。面板的鼠标/键盘钩子跑在独立线程上，
+/// 不能在那里锁状态或调 `IsWindow` 做修复，只读这个标记做快速让路判断。
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // 状态只在主线程里读写（窗口消息都在主线程），HWND 只是句柄。
 unsafe impl Send for RenameState {}
 
@@ -128,6 +132,11 @@ fn state() -> &'static Mutex<RenameState> {
 
 /// 输入框的子类过程：原来的窗口过程（拦回车 / Esc 用）
 static EDIT_ORIG: OnceLock<WNDPROC> = OnceLock::new();
+
+/// 改名窗开着吗（原子量版，供钩子线程无锁快速判断）
+pub fn is_open_fast() -> bool {
+    OPEN.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// 改名窗开着吗
 ///
@@ -210,6 +219,7 @@ pub fn open(target: Target, name: &str, at: RECT, scale: f32, owner: HWND) {
         s.committing = false;
         s.activated = false;
     }
+    OPEN.store(true, std::sync::atomic::Ordering::Release);
     unsafe {
         // 显式提到置顶组最前面：面板自己也是 TOPMOST，谁最后 SetWindowPos 谁在上面，
         // 只靠「owned 窗口压 owner」在某些时候会输给面板自己的重新置顶。
@@ -258,6 +268,7 @@ unsafe fn focus_edit(hwnd: HWND, edit: HWND) {
 
 /// 关掉改名窗（不提交）
 pub fn close() {
+    OPEN.store(false, std::sync::atomic::Ordering::Release);
     let (hwnd, font, brush, bg_brush) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
@@ -435,6 +446,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         }
         WM_DESTROY => {
+            OPEN.store(false, std::sync::atomic::Ordering::Release);
             state().lock().unwrap().hwnd = None;
             LRESULT(0)
         }

@@ -9,6 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::ImageFormat;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{FreeLibrary, COLORREF, HANDLE, HMODULE, RECT, TRUE};
@@ -37,6 +38,10 @@ use crate::render::IconBmp;
 use crate::util::wide;
 
 static CACHE: Mutex<Option<HashMap<String, Option<IconBmp>>>> = Mutex::new(None);
+
+/// 缓存代数：每次手动「刷新图标」就 +1。提取前记下代数，提取完发现代数变了
+/// 就不把旧结果写回缓存 —— 免得刷新瞬间还在后台跑的旧提取把过期图标又塞回来。
+static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// 正在后台补载的图标 key，避免同一个图标被重复排队/重复提取
 static PENDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -98,10 +103,12 @@ pub fn icon_bmp(path: &Path, size: i32) -> Option<IconBmp> {
             }
         }
     }
+    let gen = CACHE_GEN.load(Ordering::Acquire);
     let value = extract(path, size);
     // 只缓存成功结果：文件刚被移动过来时 shell 偶尔还拿不到图标，
     // 把这种「失败」缓存下来会让那个图标在整个会话里一直空着。
-    if value.is_some() {
+    // 提取期间用户点过「刷新图标」（代数变了）就不写回，免得把过期图标又塞回缓存。
+    if value.is_some() && CACHE_GEN.load(Ordering::Acquire) == gen {
         let mut guard = CACHE.lock().unwrap();
         guard.get_or_insert_with(HashMap::new).insert(key, value.clone());
     }
@@ -174,6 +181,63 @@ fn to_rgba(bmp: &IconBmp) -> Option<(u32, u32, Vec<u8>)> {
         out[i * 4 + 3] = a;
     }
     Some((bmp.w as u32, bmp.h as u32, out))
+}
+
+/// 丢掉指定路径的图标缓存（所有尺寸），下次取图标会重新向 shell / 目标程序提取。
+/// 返回清掉的条数。
+pub fn invalidate_paths(paths: &[PathBuf]) -> usize {
+    let mut removed = 0;
+    {
+        let mut guard = CACHE.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            for p in paths {
+                let prefix = format!("{}|", p.to_string_lossy().to_ascii_lowercase());
+                let before = map.len();
+                map.retain(|k, _| !k.starts_with(&prefix));
+                removed += before - map.len();
+            }
+        }
+        // 排队中的提取也作废，让 list_items 重新排一批
+        let mut pending = PENDING.lock().unwrap();
+        if let Some(set) = pending.as_mut() {
+            for p in paths {
+                let prefix = format!("{}|", p.to_string_lossy().to_ascii_lowercase());
+                set.retain(|k| !k.starts_with(&prefix));
+            }
+        }
+    }
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    removed
+}
+
+/// 丢掉某个目录（收纳盒）下全部图标的缓存。返回清掉的条数。
+pub fn invalidate_under(dir: &Path) -> usize {
+    let raw = dir.to_string_lossy().to_ascii_lowercase();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    // 路径部分以「目录 + 分隔符」开头才算这个目录里的文件（b1 不能误伤 b10）
+    let under = |key: &str| {
+        let path_part = key.rsplit_once('|').map(|(p, _)| p).unwrap_or(key);
+        path_part.starts_with(trimmed)
+            && path_part
+                .as_bytes()
+                .get(trimmed.len())
+                .is_some_and(|c| *c == b'\\' || *c == b'/')
+    };
+    let mut removed = 0;
+    {
+        let mut guard = CACHE.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            let before = map.len();
+            map.retain(|k, _| !under(k));
+            removed = before - map.len();
+        }
+        let mut pending = PENDING.lock().unwrap();
+        if let Some(set) = pending.as_mut() {
+            set.retain(|k| !under(k));
+        }
+    }
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    removed
 }
 
 fn extract(path: &Path, size: i32) -> Option<IconBmp> {
@@ -1231,6 +1295,38 @@ unsafe fn bgra_to_bitmap(w: i32, h: i32, px: &[u8]) -> Option<HBITMAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「刷新图标」：按路径精确清、按目录前缀清（且目录前缀必须带分隔符，b1 不误伤 b10）
+    #[test]
+    fn 刷新图标按路径和目录清缓存() {
+        {
+            let mut g = CACHE.lock().unwrap();
+            let map = g.get_or_insert_with(HashMap::new);
+            map.insert(r"c:/boxes/b1/a.lnk|64".into(), None);
+            map.insert(r"c:/boxes/b1/b.lnk|64".into(), None);
+            map.insert(r"c:/boxes/b2/a.lnk|64".into(), None);
+            map.insert(r"c:/boxes/b10/c.lnk|64".into(), None);
+        }
+        assert_eq!(invalidate_paths(&[PathBuf::from(r"C:/boxes/b1/a.lnk")]), 1);
+        {
+            let g = CACHE.lock().unwrap();
+            let map = g.as_ref().unwrap();
+            assert!(!map.contains_key(r"c:/boxes/b1/a.lnk|64"));
+            assert!(map.contains_key(r"c:/boxes/b1/b.lnk|64"));
+        }
+        assert_eq!(invalidate_under(Path::new(r"C:/boxes/b1")), 1);
+        {
+            let g = CACHE.lock().unwrap();
+            let map = g.as_ref().unwrap();
+            assert!(!map.contains_key(r"c:/boxes/b1/b.lnk|64"));
+            assert!(map.contains_key(r"c:/boxes/b2/a.lnk|64"));
+            assert!(map.contains_key(r"c:/boxes/b10/c.lnk|64"), "目录前缀不能误伤 b10");
+        }
+        // 清理，别影响别的测试
+        if let Some(map) = CACHE.lock().unwrap().as_mut() {
+            map.clear();
+        }
+    }
 
     /// 手动跑：`cargo test --release 导出图标预览 -- --ignored --nocapture`
     /// 会在临时目录生成预览图，用来肉眼确认默认盒子图标 / 托盘图标的样子。

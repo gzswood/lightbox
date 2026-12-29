@@ -9,20 +9,24 @@
 //! - **Ctrl + 单击**：多选；**空白处框选**：批量选
 //! - **拖动**：在面板里挪动 = 重新排序；拖出面板 = 把这批图标拖回桌面
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{DROPEFFECT_MOVE, IDropTarget};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_A, VK_CONTROL, VK_ESCAPE,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_A, VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, LoadCursorW,
-    PostMessageW, RegisterClassW, SetWindowsHookExW, SetWindowPos, ShowWindow,
-    UnhookWindowsHookEx, HC_ACTION, HHOOK, HTCLIENT, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT,
-    MA_NOACTIVATE, MSLLHOOKSTRUCT, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, LoadCursorW, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
+    SetWindowsHookExW, SetWindowPos, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    HC_ACTION, HHOOK, HTCLIENT, IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, MA_NOACTIVATE,
+    MSLLHOOKSTRUCT, MSG, PM_NOREMOVE, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_DESTROY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE,
     WM_NCHITTEST, WM_RBUTTONUP, WM_SYSKEYDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -42,6 +46,29 @@ const CLASS_NAME: &str = "LightBoxPanel";
 const WM_CLICK_OUTSIDE: u32 = 0x8100;
 /// 后台图标补载完成：把新到的图标补进当前面板并重画
 const WM_APP_ICONS: u32 = 0x8000 + 3;
+/// 钩子线程代按键：关面板 / 全选（钩子线程不直接碰窗口和状态）
+const WM_APP_CLOSE: u32 = 0x8000 + 4;
+const WM_APP_SELECT_ALL: u32 = 0x8000 + 5;
+/// 发消息给钩子线程的私有消息
+const WM_APP_HOOK_CMD: u32 = 0x8F01;
+
+/// 钩子线程使用的面板几何快照（原子量，钩子回调不做任何加锁读取）。
+/// 钩子必须留在独立线程的 message loop 上：如果和 UI 线程共用一个线程，
+/// 每次状态栏悬停重绘都会把系统下发的低级鼠标钩子回调卡住，
+/// 指针就会出现「卡一下、跳帧」。
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_X: AtomicI32 = AtomicI32::new(0);
+static PANEL_Y: AtomicI32 = AtomicI32::new(0);
+static PANEL_W: AtomicI32 = AtomicI32::new(0);
+static PANEL_H: AtomicI32 = AtomicI32::new(0);
+
+fn publish_panel_rect(hwnd: Option<HWND>, x: i32, y: i32, w: i32, h: i32) {
+    PANEL_HWND.store(hwnd.map_or(0, |h| h.0 as isize), Ordering::Release);
+    PANEL_X.store(x, Ordering::Relaxed);
+    PANEL_Y.store(y, Ordering::Relaxed);
+    PANEL_W.store(w, Ordering::Relaxed);
+    PANEL_H.store(h, Ordering::Relaxed);
+}
 
 /// 面板自己发起的拖出（拖回桌面）正在进行。
 /// 这期间用户是在面板外松手的，不能当成「点了面板外面」。
@@ -56,11 +83,6 @@ static HOVER_MODE: AtomicBool = AtomicBool::new(false);
 /// 悬停触发模式开着吗（面板开着时由长条调用）
 pub fn hover_mode() -> bool {
     HOVER_MODE.load(Ordering::Relaxed)
-}
-
-/// 面板当前开着吗（不区分是哪个盒子）
-pub fn is_open() -> bool {
-    state().lock().unwrap().hwnd.is_some()
 }
 
 /// 面板里正在拖动（排序 / 拖出）——悬停切盒先让路，别在半路换面板
@@ -301,11 +323,24 @@ struct Sort {
     dy: i32,
 }
 
+/// 面板的静态图层缓存。
+///
+/// 拆成两层：
+/// - `base`：圆角底板（毛玻璃底图 + 底色 + 分隔线 + 防撞色描边），完全不透明；
+/// - `content`：透明的预乘内容层（标题、个数牌、图标与全部文字）。
+///
+/// 悬停换格时只改哪一格被高亮，不需要重画底板、重缩毛玻璃、重建文字位图：
+/// 拷一份 base → 画两块高亮 → 叠一次 content 就能推屏。这样鼠标划过一排图标
+/// 时每帧耗时从十几毫秒降到 1~2 毫秒，界面不再发涩跳帧。
+struct Layers {
+    key: String,
+    base: Canvas,
+    content: Canvas,
+    text_bg: (u8, u8, u8),
+}
+
 struct PanelState {
     hwnd: Option<HWND>,
-    hook: Option<HHOOK>,
-    /// 键盘钩子（接 Ctrl+A 全选）。面板不激活，普通消息里收不到键盘。
-    kb_hook: Option<HHOOK>,
     box_id: String,
     items: Vec<Item>,
     /// 网格列数
@@ -353,6 +388,8 @@ struct PanelState {
     scaled_icons: Vec<Option<IconBmp>>,
     /// `scaled_icons` 对应的目标边长（0 = 还没算/需重算）
     scaled_size: i32,
+    /// 静态图层缓存（内容没变时跨帧复用）
+    layers: Option<Layers>,
 }
 
 static PANEL: OnceLock<Mutex<PanelState>> = OnceLock::new();
@@ -364,8 +401,6 @@ fn state() -> &'static Mutex<PanelState> {
     PANEL.get_or_init(|| {
         Mutex::new(PanelState {
             hwnd: None,
-            hook: None,
-            kb_hook: None,
             box_id: String::new(),
             items: Vec::new(),
             cols: 1,
@@ -392,6 +427,7 @@ fn state() -> &'static Mutex<PanelState> {
             backdrop: None,
             scaled_icons: Vec::new(),
             scaled_size: 0,
+            layers: None,
         })
     })
 }
@@ -549,9 +585,9 @@ fn place(
     }
 }
 
-/// Ctrl 键按着吗
+/// Ctrl 键按着吗（`GetAsyncKeyState` 跨线程也可靠，钩子线程和 UI 线程共用）
 fn ctrl_down() -> bool {
-    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+    unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 /// 这次拖动要带走的图标：多选状态里拖其中一个 = 整批
@@ -604,11 +640,15 @@ fn items_in_rect(items: &[Item], cols: usize, r: &RECT) -> Vec<usize> {
     out
 }
 
-/// 低级鼠标钩子：面板开着的时候盯着左键，在面板外松手就通知关闭。
+/// 低级鼠标钩子（跑在独立钩子线程上）：面板开着的时候盯着左键，在面板外松手就通知关闭。
 ///
 /// 判定用「松手」而不是「按下」：从桌面往面板里拖图标时，按下发生在桌面
 /// （面板外），如果按下就关，面板会在拖到一半时消失，放下就落空了。
 /// 改成松手判定后，落在面板里的松手不会关面板，OLE 放下才能正常生效。
+///
+/// 这个回调**不能**留在 UI 线程：低级钩子由系统串行回调，UI 线程在 WM_MOUSEMOVE
+/// 里重绘慢一点，整个系统的鼠标输入就得排队等它，表现为指针卡顿跳帧。
+/// 这里只读原子量和 `is_open_fast`，不碰面板/设置/改名/对话框的互斥锁。
 unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && (wp.0 as u32) == WM_LBUTTONUP {
         // 自己发起的拖出（面板 → 桌面）松手在面板外，不算「点了外面」
@@ -627,44 +667,47 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             return CallNextHookEx(None, code, wp, lp);
         }
         // 改名窗开着的时候，键盘和鼠标都归它 —— 点输入框不算「点了外面」
-        if crate::rename::is_open() {
+        if crate::rename::is_open_fast() {
             return CallNextHookEx(None, code, wp, lp);
         }
         let ms = &*(lp.0 as *const MSLLHOOKSTRUCT);
-        let hwnd = state().lock().unwrap().hwnd;
-        if let Some(h) = hwnd {
-            let r = {
-                let s = state().lock().unwrap();
-                RECT {
-                    left: s.origin.x,
-                    top: s.origin.y,
-                    right: s.origin.x + s.win_w,
-                    bottom: s.origin.y + s.win_h,
-                }
-            };
+        let h = PANEL_HWND.load(Ordering::Acquire);
+        if h != 0 {
+            let left = PANEL_X.load(Ordering::Relaxed);
+            let top = PANEL_Y.load(Ordering::Relaxed);
+            let w = PANEL_W.load(Ordering::Relaxed);
+            let hh = PANEL_H.load(Ordering::Relaxed);
             let p = ms.pt;
-            let inside = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+            let inside = p.x >= left && p.x < left + w && p.y >= top && p.y < top + hh;
             // 点在长条上也不算「点了外面」—— 长条自己会处理（切盒子 / 收起面板）
             let on_bar = crate::bar::contains_screen(p.x, p.y);
             if !inside && !on_bar {
-                let _ = PostMessageW(Some(h), WM_CLICK_OUTSIDE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(h as *mut core::ffi::c_void)),
+                    WM_CLICK_OUTSIDE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
     }
     CallNextHookEx(None, code, wp, lp)
 }
 
-/// 鼠标指针是不是停在面板上
+/// 鼠标指针是不是停在面板上（只读原子几何，钩子线程也能调）
 fn cursor_in_panel() -> bool {
     let mut pt = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    let s = state().lock().unwrap();
-    pt.x >= s.origin.x
-        && pt.x < s.origin.x + s.win_w
-        && pt.y >= s.origin.y
-        && pt.y < s.origin.y + s.win_h
+    let w = PANEL_W.load(Ordering::Relaxed);
+    let h = PANEL_H.load(Ordering::Relaxed);
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let x = PANEL_X.load(Ordering::Relaxed);
+    let y = PANEL_Y.load(Ordering::Relaxed);
+    pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
 }
 
 /// 选中全部图标
@@ -679,41 +722,180 @@ fn select_all() {
     }
 }
 
-/// 低级键盘钩子：接 Ctrl+A（全选）和 Esc（关面板）。
+/// 低级键盘钩子（同样跑在钩子线程上）：接 Ctrl+A（全选）和 Esc（关面板）。
 ///
 /// 面板是 WS_EX_NOACTIVATE 的，永远拿不到键盘焦点，WM_KEYDOWN 里收不到这些键
 /// （旧版是 WebView，窗口有焦点才收得到）。改用全局钩子。
 ///
 /// ESC 不要求鼠标停在面板上：点长条展开盒子时鼠标还在长条上，以前那个
 /// `cursor_in_panel` 判断让 ESC 看起来完全没反应。只要面板开着，按 ESC
-/// 就把面板收起（同时退出悬停触发模式）。改名窗 / 系统弹窗 / 菜单开着时
+/// 就把面板收起（同时退出悬停触发模式）。改名窗 / 系统弹窗 / 菜单 / 设置页开着时
 /// 键盘归它们处理，这里放行。
+///
+/// 钩子线程里不直接关窗/改状态，只 PostMessage 给面板窗口由 UI 线程处理。
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && (wp.0 as u32) == WM_KEYDOWN {
         // 改名窗开着的时候键盘归它：Esc 是「撤销改名」，不是「关面板」
         // 系统弹窗 / 菜单 / 设置页开着同理（Esc 是取消它们的）
-        if crate::rename::is_open()
+        if crate::rename::is_open_fast()
             || crate::dialog::is_open()
             || crate::menu::is_open()
-            || crate::settings::is_open()
+            || crate::settings::is_open_fast()
         {
             return CallNextHookEx(None, code, wp, lp);
         }
+        let h = PANEL_HWND.load(Ordering::Acquire);
+        if h == 0 {
+            return CallNextHookEx(None, code, wp, lp);
+        }
+        let hwnd = HWND(h as *mut core::ffi::c_void);
         let ks = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        if ks.vkCode == VK_ESCAPE.0 as u32 && is_open() {
+        if ks.vkCode == VK_ESCAPE.0 as u32 {
             // 收掉全部盒子弹窗（当前只存在一个面板窗口），并随之退出悬停模式
-            close();
+            let _ = PostMessageW(Some(hwnd), WM_APP_CLOSE, WPARAM(0), LPARAM(0));
             // 吃掉这个键：不然前台程序也会收到，在那边也按一次 ESC
             return LRESULT(1);
         }
         // Ctrl+A 只在鼠标停在面板上时接管 —— 否则用户在别的程序里按 Ctrl+A
         // 会被我们抢走，那比没有这个功能还糟。
         if cursor_in_panel() && ks.vkCode == VK_A.0 as u32 && ctrl_down() {
-            select_all();
+            let _ = PostMessageW(Some(hwnd), WM_APP_SELECT_ALL, WPARAM(0), LPARAM(0));
             return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wp, lp)
+}
+
+/// 发给钩子线程的命令
+enum HookCmd {
+    Install(SyncSender<Result<(), String>>),
+    Uninstall(SyncSender<()>),
+}
+
+static HOOK_CMDS: Mutex<Vec<HookCmd>> = Mutex::new(Vec::new());
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+
+/// 钩子线程：常驻一个带消息循环的线程，按命令装/卸低级钩子。
+fn hook_thread_main(ready: impl FnOnce()) {
+    unsafe {
+        let mut msg = MSG::default();
+        // 先建好线程消息队列，PostThreadMessage 才能投递到本线程
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::Release);
+        ready();
+        let mut mouse: Option<HHOOK> = None;
+        let mut kb: Option<HHOOK> = None;
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_APP_HOOK_CMD {
+                let cmds: Vec<HookCmd> = {
+                    let mut q = HOOK_CMDS.lock().unwrap();
+                    q.drain(..).collect()
+                };
+                for cmd in cmds {
+                    match cmd {
+                        HookCmd::Install(ack) => {
+                            let mut err: Option<String> = None;
+                            if mouse.is_none() {
+                                match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
+                                    Ok(h) => mouse = Some(h),
+                                    Err(e) => {
+                                        if err.is_none() {
+                                            err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if kb.is_none() {
+                                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0)
+                                {
+                                    Ok(h) => kb = Some(h),
+                                    Err(e) => {
+                                        if err.is_none() {
+                                            err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = ack.send(match err {
+                                Some(e) => Err(e),
+                                None => Ok(()),
+                            });
+                        }
+                        HookCmd::Uninstall(ack) => {
+                            if let Some(h) = mouse.take() {
+                                let _ = UnhookWindowsHookEx(h);
+                            }
+                            if let Some(h) = kb.take() {
+                                let _ = UnhookWindowsHookEx(h);
+                            }
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            } else {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if let Some(h) = mouse.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(h) = kb.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
+}
+
+/// 装上鼠标 + 键盘钩子（在钩子线程上执行，等它确认）
+fn hooks_install() -> Result<(), String> {
+    if HOOK_TID.load(Ordering::Acquire) == 0 {
+        let (rtx, rrx) = mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("lightbox-panel-hooks".into())
+            .spawn(move || {
+                hook_thread_main(move || {
+                    let _ = rtx.send(());
+                })
+            })
+            .map_err(|e| format!("创建钩子线程失败：{e}"))?;
+        rrx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "钩子线程启动超时".to_string())?;
+    }
+    let tid = HOOK_TID.load(Ordering::Acquire);
+    if tid == 0 {
+        return Err("钩子线程未就绪".into());
+    }
+    let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    HOOK_CMDS.lock().unwrap().push(HookCmd::Install(tx));
+    unsafe {
+        let _ = PostThreadMessageW(tid, WM_APP_HOOK_CMD, WPARAM(0), LPARAM(0));
+    }
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(r) => r,
+        Err(_) => Err("钩子线程无响应".into()),
+    }
+}
+
+/// 卸掉钩子并等钩子线程确认（必须在 DestroyWindow 之前，免得钩子还拿着旧句柄）
+fn hooks_uninstall() {
+    if HOOK_TID.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    HOOK_CMDS.lock().unwrap().push(HookCmd::Uninstall(tx));
+    unsafe {
+        let _ = PostThreadMessageW(
+            HOOK_TID.load(Ordering::Acquire),
+            WM_APP_HOOK_CMD,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -753,6 +935,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_APP_ICONS => {
             refresh_item_icons(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_CLOSE => {
+            // 钩子线程转过来的 ESC：由 UI 线程真正关窗
+            close();
+            LRESULT(0)
+        }
+        WM_APP_SELECT_ALL => {
+            select_all();
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -1173,16 +1364,17 @@ pub fn open(box_id: &str, seg: &RECT, bar: &RECT, edge: Option<crate::geom::Edge
         s.drag_mode = DragMode::Idle;
         s.batch.clear();
         s.backdrop = backdrop;
-        // 换了盒子/重算尺寸：缩放图标缓存作废
+        // 换了盒子/重算尺寸：缩放图标缓存与静态图层作废
         s.scaled_icons.clear();
         s.scaled_size = 0;
+        s.layers = None;
+    }
+    publish_panel_rect(Some(hwnd), x, y, win_w, win_h);
+    // 低级钩子装在独立线程上（不能和 UI 线程抢消息循环，否则悬停重绘会卡鼠标）
+    if let Err(e) = hooks_install() {
+        log::info(&format!("安装面板钩子失败：{e}"));
     }
     unsafe {
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
-        state().lock().unwrap().hook = hook;
-        // 键盘钩子：面板不激活，收不到 WM_KEYDOWN，Ctrl+A 得靠它
-        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0).ok();
-        state().lock().unwrap().kb_hook = kb;
         let _ = SetWindowPos(
             hwnd,
             Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
@@ -1245,23 +1437,19 @@ pub fn close() {
 
 /// 只换/关面板窗口，不动悬停触发模式（`open` 切换盒子时用）
 fn close_inner() {
-    let (hwnd, hook, kb_hook, dt) = {
+    let (hwnd, dt) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
-        let k = s.hook.take();
-        let kb = s.kb_hook.take();
         let d = s.drop_target.take();
         s.head_hover = None;
         s.head_press = None;
-        (h, k, kb, d)
+        s.layers = None;
+        (h, d)
     };
+    // 先摘几何快照再卸钩子：钩子线程看到窗口已无，就不会再往旧句柄投消息
+    publish_panel_rect(None, 0, 0, 0, 0);
+    hooks_uninstall();
     unsafe {
-        if let Some(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
-        if let Some(h) = kb_hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
         if let Some(h) = hwnd {
             // 窗口销毁前必须先撤销放置目标
             crate::dnd::unregister_drop_target(h);
@@ -1374,10 +1562,9 @@ pub fn refresh_head() {
     }
 }
 
-/// 按当前显示尺寸缩好的图标快照（带缓存；items / 尺寸 / 图标变化时重算）
-fn scaled_icons_snapshot() -> Vec<Option<IconBmp>> {
+/// 按当前显示尺寸缩好图标（缓存；items / 尺寸 / 图标变化时重算）
+fn ensure_scaled_icons(s: &mut PanelState) {
     let size = icon_size();
-    let mut s = state().lock().unwrap();
     if s.scaled_size != size || s.scaled_icons.len() != s.items.len() {
         s.scaled_icons = s
             .items
@@ -1386,73 +1573,80 @@ fn scaled_icons_snapshot() -> Vec<Option<IconBmp>> {
             .collect();
         s.scaled_size = size;
     }
-    s.scaled_icons.clone()
 }
 
-fn repaint(hwnd: HWND) {
-    // 按当前显示尺寸预先缩好的图标（缓存；重绘时不再逐个做面积平均缩放）
-    let scaled = scaled_icons_snapshot();
-    let (w, h, items, cols, hover, sel, sort, marquee, drag, box_id, head_hover) = {
-        let s = state().lock().unwrap();
-        (
-            s.win_w,
-            s.win_h,
-            s.items.clone(),
-            s.cols,
-            s.hover,
-            s.sel.clone(),
-            s.sort.clone(),
-            s.marquee,
-            s.batch.clone(),
-            s.box_id.clone(),
-            s.head_hover,
-        )
-    };
-    if w <= 0 || h <= 0 {
-        return;
+/// 静态图层的缓存签名：这些输入任一变化都重建 base/content 两层。
+fn layers_key(
+    s: &PanelState,
+    title: &str,
+    bg: (u8, u8, u8),
+    acrylic: bool,
+    radius_on: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut k = String::with_capacity(200 + s.items.len() * 64);
+    let _ = write!(
+        k,
+        "{}x{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|",
+        s.win_w,
+        s.win_h,
+        s.box_id,
+        title,
+        bg.0,
+        bg.1,
+        bg.2,
+        acrylic as u8,
+        radius_on as u8,
+        crate::render::font_generation(),
+        SCALE_100.load(Ordering::Relaxed),
+        s.cols,
+        crate::rename::renaming_box() as u8
+    );
+    for it in &s.items {
+        k.push_str(&it.name);
+        k.push('\x1f');
+        k.push_str(&it.file);
+        k.push('\x1f');
+        k.push(if it.icon.is_some() { '1' } else { '0' });
+        k.push('\x1e');
     }
-    let cfg = app().cfg.lock().unwrap().clone();
-    let bg = crate::util::parse_hex(&cfg.panel_bg).unwrap_or((0x5A, 0x60, 0x6B));
-    // 文字颜色永远由背景色算出来（theme 的硬规则）：用户把面板调成浅色，
-    // 标题和图标名就得跟着变深，不然看不清。
-    let fg = crate::theme::text_on(bg);
-    let muted = crate::theme::muted_on(bg);
-    // 底板固定完全不透明：透明度那一项已经去掉（半透明之后桌面透上来，
-    // 浅色底和深色壁纸一撞，字和底子都糊，实际用下来不值当）。
-    // 只有开毛玻璃时底板本身要留一点透明度，否则底下那张模糊快照完全看不见。
-    let alpha = if cfg.panel_acrylic { 163 } else { 255 };
+    k
+}
 
-    let mut canvas = Canvas::new(w, h);
-    let radius = if cfg.panel_radius {
-        (D_PANEL_RADIUS * scale()).round()
-    } else {
-        0.0
-    };
-
+/// 构建静态图层：是完全不透明的底板（毛玻璃 + 底色 + 分隔线 + 描边）和透明的
+/// 预乘内容层（标题/图标/文字）。只在内容或配置变化时重建一次。
+fn build_layers(
+    s: &PanelState,
+    key: String,
+    w: i32,
+    h: i32,
+    bg: (u8, u8, u8),
+    fg: (u8, u8, u8),
+    muted: (u8, u8, u8),
+    alpha: u8,
+    radius: f32,
+    acrylic: bool,
+    title: &str,
+) -> Layers {
+    let mut base = Canvas::new(w, h);
     // 毛玻璃：先把面板底下那块屏幕截下来糊掉当底，再压一层带透明度的底色。
-    // 顺序很重要 —— 玻璃图在底下，底色（半透明）盖在上面，才有「磨砂」的层次。
-    if cfg.panel_acrylic {
-        let backdrop = state().lock().unwrap().backdrop.clone();
-        if let Some(b) = backdrop {
-            let scaled = crate::glass::scale_up(&b, w, h);
-            canvas.blend_bitmap_round(0, 0, &scaled, radius);
+    if acrylic {
+        if let Some(b) = s.backdrop.as_ref() {
+            let scaled = crate::glass::scale_up(b, w, h);
+            base.blend_bitmap_round(0, 0, &scaled, radius);
         }
     }
-    canvas.fill_round_rect(0, 0, w, h, radius, bg, alpha);
+    base.fill_round_rect(0, 0, w, h, radius, bg, alpha);
 
     // 文字走 ClearType 直出（灰度抗锯齿在 12px 中文上会糊成一团灰）。
-    //
-    // 直出必须知道字底下真正的颜色，不能拿 cfg 里的 `bg` 顶替：毛玻璃面板的真实
-    // 颜色是「底图 × 0.36 + 底色 × 0.64」，和 bg 差得很远，拿 bg 去算会在字周围
-    // 糊出一圈亮边。所以直接取画布上真正的颜色（三点平均）当底色。
-    // 只认 alpha == 255 的采样点：圆角外那一圈是透明的，不能拿来平均。
+    // 直出必须知道字底下真正的颜色，直接取画布上真正的颜色（三点平均）当底色。
     let text_bg = {
         let sample = |fx: f32| -> Option<(u8, u8, u8)> {
             let sx = ((w as f32 * fx) as i32).clamp(0, w - 1);
             let sy = (h / 2).clamp(0, h - 1);
             let o = (sy * w + sx) as usize * 4;
-            match canvas.px.get(o + 3) {
-                Some(255) => Some((canvas.px[o + 2], canvas.px[o + 1], canvas.px[o])),
+            match base.px.get(o + 3) {
+                Some(255) => Some((base.px[o + 2], base.px[o + 1], base.px[o])),
                 _ => None,
             }
         };
@@ -1469,95 +1663,262 @@ fn repaint(hwnd: HWND) {
     };
     crate::render::set_text_mode(text_bg, true);
 
-    // —— 头部 ——
-    let title = cfg
-        .boxes
-        .iter()
-        .find(|b| b.id == box_id)
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| "LightBox".into());
-    // 改名热区只包住名字这几个字 —— 记下文字墨迹宽度，命中判定要用
-    let (_, title_ink) = title_text(&title);
-    let title_w = title_ink.2;
-    state().lock().unwrap().title_w = title_w;
-    draw_head(&mut canvas, w, &title, items.len(), fg, muted, head_hover);
-
-    // 拖动中的那批图标：先从原位「抽掉」，剩下的按落点重排 ——
-    // 这样预览和松手之后 apply_reorder 的结果一致
-    let batch: Vec<usize> = if sort.is_some() { drag } else { Vec::new() };
-    let at = sort.as_ref().map(|t| t.to).unwrap_or(0);
-    let batch_len = batch.len();
-
-    let mut slot = 0usize;
-    for (i, it) in items.iter().enumerate() {
-        if batch.contains(&i) {
-            continue; // 被拖的那批最后单独画
-        }
-        let final_slot = if slot < at { slot } else { slot + batch_len };
-        let (cx, cy) = cell_origin(final_slot, cols);
-        let selected = sel.contains(&i);
-        let hovered = hover == Some(i) && sort.is_none();
-        draw_cell(
-            &mut canvas,
-            it,
-            scaled.get(i).and_then(|o| o.as_ref()),
-            cx,
-            cy,
-            selected,
-            hovered,
-            fg,
-        );
-        slot += 1;
+    // 头部和网格之间的分隔线
+    base.fill_round_rect(0, head_h(), w, px(D_HEAD_LINE), 0.0, fg, 26);
+    // 防撞色描边（画在底板最上层，不会被内容盖掉）
+    let edge = crate::theme::mix(bg, fg, 0.32);
+    if radius > 0.0 {
+        base.stroke_round_rect(1, 1, w - 2, h - 2, radius - 1.0, edge, alpha);
+    } else {
+        base.stroke_round_rect(0, 0, w, h, 0.0, edge, alpha);
     }
 
-    // 被拖动的图标跟着指针走
-    if let Some(t) = &sort {
-        for &b in &batch {
-            if let Some(it) = items.get(b) {
-                let (cx, cy) = cell_origin(b, cols);
-                draw_cell(
-                    &mut canvas,
-                    it,
-                    scaled.get(b).and_then(|o| o.as_ref()),
-                    cx + t.dx,
-                    cy + t.dy,
-                    true,
-                    false,
+    let mut content = Canvas::new(w, h);
+    draw_head_ex(
+        &mut content,
+        w,
+        title,
+        s.items.len(),
+        fg,
+        muted,
+        None,
+        true,
+        false,
+    );
+    for (i, it) in s.items.iter().enumerate() {
+        let (cx, cy) = cell_origin(i, s.cols);
+        draw_cell_ex(
+            &mut content,
+            it,
+            s.scaled_icons.get(i).and_then(|o| o.as_ref()),
+            cx,
+            cy,
+            false,
+            false,
+            fg,
+            true,
+        );
+    }
+    if s.items.is_empty() {
+        draw_empty_hint_ex(&mut content, w, h, muted, true);
+    }
+    Layers {
+        key,
+        base,
+        content,
+        text_bg,
+    }
+}
+
+fn repaint(hwnd: HWND) {
+    // 先取配色和标题（锁顺序：先 cfg 后 state）
+    let bg = {
+        let cfg = app().cfg.lock().unwrap();
+        (
+            crate::util::parse_hex(&cfg.panel_bg).unwrap_or((0x5A, 0x60, 0x6B)),
+            cfg.panel_acrylic,
+            cfg.panel_radius,
+            {
+                let s = state().lock().unwrap();
+                let id = &s.box_id;
+                cfg.boxes
+                    .iter()
+                    .find(|b| b.id == *id)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| "LightBox".into())
+            },
+        )
+    };
+    let (bg, acrylic, radius_on, title) = bg;
+    // 文字颜色永远由背景色算出来（theme 的硬规则）：用户把面板调成浅色，
+    // 标题和图标名就得跟着变深，不然看不清。
+    let fg = crate::theme::text_on(bg);
+    let muted = crate::theme::muted_on(bg);
+    // 底板固定完全不透明；只有开毛玻璃时底板本身留一点透明度让模糊底图透出来。
+    let alpha = if acrylic { 163 } else { 255 };
+    let radius = if radius_on {
+        (D_PANEL_RADIUS * scale()).round()
+    } else {
+        0.0
+    };
+
+    let mut s = state().lock().unwrap();
+    let (w, h) = (s.win_w, s.win_h);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    ensure_scaled_icons(&mut s);
+    let key = layers_key(&s, &title, bg, acrylic, radius_on);
+    let stale = match &s.layers {
+        Some(l) => l.key != key || l.base.w != w || l.base.h != h,
+        None => true,
+    };
+    if stale {
+        let layers = build_layers(&s, key, w, h, bg, fg, muted, alpha, radius, acrylic, &title);
+        s.layers = Some(layers);
+    }
+    // 改名热区只包住名字这几个字 —— 记下文字墨迹宽度，命中判定要用
+    let (_, title_ink) = title_text(&title);
+    s.title_w = title_ink.2;
+
+    let layers = s.layers.as_ref().unwrap();
+    crate::render::set_text_mode(layers.text_bg, true);
+    // 底板整块拷出来（1MB 级 memcpy），后续只往上叠变化的部分
+    let mut canvas = Canvas {
+        w,
+        h,
+        px: layers.base.px.clone(),
+    };
+
+    if s.sort.is_some() || s.marquee.is_some() {
+        // 拖动 / 框选：格子位置或框选矩形在动，走完整绘制（较少发生）
+        let head_hover = s.head_hover;
+        draw_head_ex(
+            &mut canvas,
+            w,
+            &title,
+            s.items.len(),
+            fg,
+            muted,
+            head_hover,
+            false,
+            true,
+        );
+        let sort = s.sort.clone();
+        let batch: Vec<usize> = if sort.is_some() {
+            s.batch.clone()
+        } else {
+            Vec::new()
+        };
+        let at = sort.as_ref().map(|t| t.to).unwrap_or(0);
+        let batch_len = batch.len();
+        // 拖动中的那批图标：先从原位「抽掉」，剩下的按落点重排
+        let mut slot = 0usize;
+        for (i, it) in s.items.iter().enumerate() {
+            if batch.contains(&i) {
+                continue; // 被拖的那批最后单独画
+            }
+            let final_slot = if slot < at { slot } else { slot + batch_len };
+            let (cx, cy) = cell_origin(final_slot, s.cols);
+            let selected = s.sel.contains(&i);
+            let hovered = s.hover == Some(i) && sort.is_none();
+            draw_cell_ex(
+                &mut canvas,
+                it,
+                s.scaled_icons.get(i).and_then(|o| o.as_ref()),
+                cx,
+                cy,
+                selected,
+                hovered,
+                fg,
+                false,
+            );
+            slot += 1;
+        }
+        if let Some(t) = &sort {
+            for &b in &batch {
+                if let Some(it) = s.items.get(b) {
+                    let (cx, cy) = cell_origin(b, s.cols);
+                    draw_cell_ex(
+                        &mut canvas,
+                        it,
+                        s.scaled_icons.get(b).and_then(|o| o.as_ref()),
+                        cx + t.dx,
+                        cy + t.dy,
+                        true,
+                        false,
+                        fg,
+                        false,
+                    );
+                }
+            }
+            for k in 0..batch_len {
+                let (tx, ty) = cell_origin(at + k, s.cols);
+                canvas.fill_round_rect(tx, ty, cell_w(), cell_h(), 12.0, fg, 44);
+            }
+        }
+        if let Some(m) = &s.marquee {
+            let mw = (m.right - m.left).max(1);
+            let mh = (m.bottom - m.top).max(1);
+            canvas.fill_round_rect(m.left, m.top, mw, mh, 0.0, SEL_COLOR, 34);
+            stroke_rect(&mut canvas, m, SEL_COLOR, 180);
+        }
+        if s.items.is_empty() {
+            draw_empty_hint_ex(&mut canvas, w, h, muted, false);
+        }
+    } else {
+        // 悬停快路径：底板已在画布里，只需补格子高亮 / 头部按钮悬停底 / 更新小牌，
+        // 再把静态内容层叠上去 —— 不用重画背景、重缩毛玻璃、重建文字位图。
+        let hover = s.hover;
+        let head_hover = s.head_hover;
+        for i in 0..s.items.len() {
+            let (cx, cy) = cell_origin(i, s.cols);
+            if s.sel.contains(&i) {
+                canvas.fill_round_rect(cx, cy, cell_w(), cell_h(), 12.0, SEL_COLOR, 80);
+            } else if hover == Some(i) {
+                canvas.fill_round_rect(cx, cy, cell_w(), cell_h(), 12.0, fg, 30);
+            }
+        }
+        if let Some(hh) = head_hover {
+            let (mr, cr) = right_buttons(w);
+            let rect = match hh {
+                HeadHit::More => Some(mr),
+                HeadHit::Close => Some(cr),
+                _ => None,
+            };
+            if let Some(r) = rect {
+                canvas.fill_round_rect(
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    8.0,
                     fg,
+                    34,
                 );
             }
         }
-        // 落点提示：把要落进去的那几格点亮（同样按底板反色，浅底不会看不见）
-        for k in 0..batch_len {
-            let (tx, ty) = cell_origin(at + k, cols);
-            canvas.fill_round_rect(tx, ty, cell_w(), cell_h(), 12.0, fg, 44);
-        }
-    }
-
-    // 框选矩形
-    if let Some(m) = &marquee {
-        let mw = (m.right - m.left).max(1);
-        let mh = (m.bottom - m.top).max(1);
-        canvas.fill_round_rect(m.left, m.top, mw, mh, 0.0, SEL_COLOR, 34);
-        stroke_rect(&mut canvas, m, SEL_COLOR, 180);
-    }
-
-    // 空盒子：一行提示，告诉用户往哪儿拖
-    if items.is_empty() {
-        draw_empty_hint(&mut canvas, w, h, muted);
-    }
-
-    // 防撞色描边：设置页和弹窗底色是同一个值，叠在一起时分不清哪块在前。
-    // 沿形状内侧描 1px 由底色推导出来的对比色（浅底配深线、深底配浅线），
-    // 两块同色窗口挨着也能一眼看出边界。画在最后，别被头部那条分隔线盖掉。
-    let edge = crate::theme::mix(bg, fg, 0.32);
-    if radius > 0.0 {
-        canvas.stroke_round_rect(1, 1, w - 2, h - 2, radius - 1.0, edge, alpha);
-    } else {
-        canvas.stroke_round_rect(0, 0, w, h, 0.0, edge, alpha);
+        // 「更新」小牌底座颜色随悬停变化，不在静态内容层里，单独画
+        draw_update_chip(&mut canvas, w, head_hover);
+        canvas.blend_layer(&layers.content);
     }
 
     crate::render::push_layered(hwnd, &canvas);
+}
+
+/// 头部「更新」小牌（蓝底白字，悬停变亮）。放在动态绘制里，静态层不含它。
+fn draw_update_chip(canvas: &mut Canvas, w: i32, hover: Option<HeadHit>) {
+    let Some(ur) = update_hit(w) else {
+        return;
+    };
+    let bw = ur.right - ur.left;
+    let bh = ur.bottom - ur.top;
+    let base = if hover == Some(HeadHit::Update) {
+        (66, 133, 244)
+    } else {
+        (47, 111, 235)
+    };
+    canvas.fill_round_rect(ur.left, ur.top, bw, bh, 6.0 * scale(), base, 255);
+    if let Some(txt) = crate::render::text("更新", px(10.0), true) {
+        let (ix, iy, iw, ih) = ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
+        // 这块是实心蓝底，直出要按蓝底算，不然白字边缘会发灰
+        let saved = crate::render::text_mode();
+        if saved.1 {
+            crate::render::set_text_mode(base, true);
+        }
+        put_text_mode(
+            canvas,
+            ur.left + bw / 2 - (ix + iw / 2),
+            ur.top + bh / 2 - (iy + ih / 2),
+            "更新",
+            px(10.0),
+            true,
+            (255, 255, 255),
+            &txt,
+            false,
+        );
+        crate::render::set_text_mode(saved.0, saved.1);
+    }
 }
 
 /// 文字位图里真正有墨迹的范围，返回 **(x, y, 宽, 高)**（都是位图内坐标）。
@@ -1590,7 +1951,7 @@ fn ink_rect(bmp: &crate::render::TextBitmap) -> Option<(i32, i32, i32, i32)> {
 ///
 /// `fallback` 是调用方为了排版（墨迹居中、宽度判断）已经渲染好的灰度位图，
 /// 两种位图尺寸一致，位置可以直接共用。
-fn put_text(
+fn put_text_mode(
     canvas: &mut Canvas,
     x: i32,
     y: i32,
@@ -1599,11 +1960,16 @@ fn put_text(
     bold: bool,
     color: (u8, u8, u8),
     fallback: &crate::render::Text,
+    layer: bool,
 ) {
     let (bg, opaque) = crate::render::text_mode();
     if opaque {
         if let Some(t) = crate::render::text_on(s, size, bold, bg, color) {
-            canvas.blit_text_on(x, y, &t);
+            if layer {
+                canvas.blit_text_on_layer(x, y, &t);
+            } else {
+                canvas.blit_text_on(x, y, &t);
+            }
             return;
         }
     }
@@ -1625,7 +1991,7 @@ fn title_text(title: &str) -> (Option<crate::render::Text>, (i32, i32, i32, i32)
     }
 }
 
-fn draw_head(
+fn draw_head_ex(
     canvas: &mut Canvas,
     w: i32,
     title: &str,
@@ -1633,6 +1999,8 @@ fn draw_head(
     fg: (u8, u8, u8),
     muted: (u8, u8, u8),
     hover: Option<HeadHit>,
+    layer: bool,
+    include_update: bool,
 ) {
     let (tr, mr, cr) = head_hits(w);
 
@@ -1641,7 +2009,7 @@ fn draw_head(
     if let Some(txt) = &title_txt {
         // 墨迹左边贴 tr.left、墨迹中线贴头部中线 —— 不同名字、不同字数的标题
         // 起笔位置和视觉重心都一致，看着才「规矩」
-        put_text(
+        put_text_mode(
             canvas,
             tr.left - ix,
             (head_h() - ih) / 2 - iy,
@@ -1650,6 +2018,7 @@ fn draw_head(
             true,
             fg,
             txt,
+            layer,
         );
     }
 
@@ -1663,7 +2032,7 @@ fn draw_head(
             let bh = px(17.0);
             let by = (head_h() - bh) / 2;
             canvas.fill_round_rect(cx, by, bw, bh, bh as f32 / 2.0, fg, 30);
-            put_text(
+            put_text_mode(
                 canvas,
                 cx + (bw - iw) / 2 - ix,
                 by + (bh - ih) / 2 - iy,
@@ -1672,41 +2041,13 @@ fn draw_head(
                 true,
                 muted,
                 &txt,
+                layer,
             );
         }
     }
 
-    // 「更新」：蓝底白字小牌，紧挨「⋯」左边。
-    // 底色写死不用主题色 —— 面板底色可能很深，主题强调色配白字会看不清。
-    if let Some(ur) = update_hit(w) {
-        let bw = ur.right - ur.left;
-        let bh = ur.bottom - ur.top;
-        let base = if hover == Some(HeadHit::Update) {
-            (66, 133, 244)
-        } else {
-            (47, 111, 235)
-        };
-        canvas.fill_round_rect(ur.left, ur.top, bw, bh, 6.0 * scale(), base, 255);
-        if let Some(txt) = crate::render::text("更新", px(10.0), true) {
-            let (ix, iy, iw, ih) =
-                ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
-            // 这块是实心蓝底，直出要按蓝底算，不然白字边缘会发灰
-            let saved = crate::render::text_mode();
-            if saved.1 {
-                crate::render::set_text_mode(base, true);
-            }
-            put_text(
-                canvas,
-                ur.left + bw / 2 - (ix + iw / 2),
-                ur.top + bh / 2 - (iy + ih / 2),
-                "更新",
-                px(10.0),
-                true,
-                (255, 255, 255),
-                &txt,
-            );
-            crate::render::set_text_mode(saved.0, saved.1);
-        }
+    if include_update {
+        draw_update_chip(canvas, w, hover);
     }
 
     // 「⋯」和「✕」：悬停时给个底。字号比原来放大一档，
@@ -1718,14 +2059,14 @@ fn draw_head(
     for (r, glyph, size, id) in buttons {
         let bw = r.right - r.left;
         let bh = r.bottom - r.top;
-        if hover == Some(id) {
+        if !layer && hover == Some(id) {
             canvas.fill_round_rect(r.left, r.top, bw, bh, 8.0, fg, 34);
         }
         if let Some(txt) = crate::render::text(glyph, size, false) {
             let (ix, iy, iw, ih) =
                 ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
             // 让墨迹框中心落在按钮中心，而不是让位图左上角对齐
-            put_text(
+            put_text_mode(
                 canvas,
                 r.left + bw / 2 - (ix + iw / 2),
                 r.top + bh / 2 - (iy + ih / 2),
@@ -1734,22 +2075,26 @@ fn draw_head(
                 false,
                 muted,
                 &txt,
+                layer,
             );
         }
     }
-
-    // 头部和网格之间的分隔线
-    canvas.fill_round_rect(0, head_h(), w, px(D_HEAD_LINE), 0.0, fg, 26);
 }
 
 /// 空盒子的提示文字
-fn draw_empty_hint(canvas: &mut Canvas, w: i32, h: i32, muted: (u8, u8, u8)) {
+fn draw_empty_hint_ex(
+    canvas: &mut Canvas,
+    w: i32,
+    h: i32,
+    muted: (u8, u8, u8),
+    layer: bool,
+) {
     let lines = ["把桌面上的快捷方式", "拖到这个盒子里"];
     let top = grid_top() + px(24.0);
     for (i, line) in lines.iter().enumerate() {
         if let Some(txt) = crate::render::text(line, px(12.0), false) {
             let (ix, _, iw, _) = ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
-            put_text(
+            put_text_mode(
                 canvas,
                 (w - iw) / 2 - ix,
                 top + i as i32 * (txt.h + px(4.0)),
@@ -1758,6 +2103,7 @@ fn draw_empty_hint(canvas: &mut Canvas, w: i32, h: i32, muted: (u8, u8, u8)) {
                 false,
                 muted,
                 &txt,
+                layer,
             );
         }
     }
@@ -1765,7 +2111,8 @@ fn draw_empty_hint(canvas: &mut Canvas, w: i32, h: i32, muted: (u8, u8, u8)) {
 }
 
 /// 画一个格子（图标 + 名字）；`icon` 是已按面板尺寸缩好的位图
-fn draw_cell(
+#[allow(clippy::too_many_arguments)]
+fn draw_cell_ex(
     canvas: &mut Canvas,
     it: &Item,
     icon: Option<&IconBmp>,
@@ -1774,6 +2121,7 @@ fn draw_cell(
     selected: bool,
     hovered: bool,
     fg: (u8, u8, u8),
+    layer: bool,
 ) {
     if selected {
         canvas.fill_round_rect(cx, cy, cell_w(), cell_h(), 12.0, SEL_COLOR, 80);
@@ -1798,7 +2146,7 @@ fn draw_cell(
         if let Some(txt) = crate::render::text(line, label_px(), false) {
             // 按墨迹居中：`txt.w` 多算的那几像素会让名字整体偏左
             let (ix, _, iw, _) = ink_rect(&txt.bmp).unwrap_or((0, 0, txt.bmp.w, txt.bmp.h));
-            put_text(
+            put_text_mode(
                 canvas,
                 cx + (cell_w() - iw) / 2 - ix,
                 top + i as i32 * step,
@@ -1807,6 +2155,7 @@ fn draw_cell(
                 false,
                 fg,
                 &txt,
+                layer,
             );
         }
     }
@@ -1929,9 +2278,10 @@ fn refresh_item_icons(hwnd: HWND) {
             }
         }
         if changed {
-            // 图标变了：按显示尺寸缩好的缓存作废，重画时重算
+            // 图标变了：按显示尺寸缩好的缓存与静态内容层作废，重画时重算
             s.scaled_icons.clear();
             s.scaled_size = 0;
+            s.layers = None;
         }
         changed
     };
@@ -2052,6 +2402,8 @@ pub fn apply_theme() {
     } else {
         state().lock().unwrap().backdrop = None;
     }
+    // 底图 / 配色 / 圆角变了：静态图层整体作废
+    state().lock().unwrap().layers = None;
     repaint(h);
 }
 
@@ -2110,7 +2462,9 @@ pub fn reload() {
         s.hover = None;
         s.scaled_icons.clear();
         s.scaled_size = 0;
+        s.layers = None;
     }
+    publish_panel_rect(Some(h), x, y, win_w, win_h);
     unsafe {
         let _ = SetWindowPos(
             h,

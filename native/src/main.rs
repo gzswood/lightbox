@@ -17,6 +17,7 @@ mod dialog;
 mod dnd;
 mod geom;
 mod glass;
+mod hotkey;
 mod http;
 mod iconpick;
 mod icons;

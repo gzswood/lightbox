@@ -13,7 +13,7 @@ use crate::desktop;
 use crate::icons;
 
 /// 一个收纳盒（长条上的一个分段）
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BoxConfig {
     pub id: String,
     pub name: String,
@@ -33,6 +33,12 @@ pub struct BoxConfig {
     /// 面板里的自定义顺序（存文件名）。空 = 按名称排。用户拖动图标后写入。
     #[serde(default)]
     pub order: Vec<String>,
+    /// 打开这个收纳盒的全局快捷键（如 "Alt+1"）。
+    ///
+    /// 三种取值：`None` = 老配置里没有这个字段（载入时按顺序补默认 Alt+1、Alt+2…）；
+    /// `Some("")` = 用户主动清空（不再自动分配）；`Some("Alt+1")` = 已设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
 }
 
 /// Dock 模式下长条贴哪条屏幕边。
@@ -214,6 +220,10 @@ pub struct Config {
     /// 只有用户在「设置 → 功能设置」里主动打开，才记录启动、出错和一次性动作。
     #[serde(default)]
     pub diagnostics: bool,
+    /// 「模式切换」全局快捷键（任务栏模式 ⇄ Dock 模式）。
+    /// `None` / 空串 = 未设置（默认留空，不自动分配）。
+    #[serde(default)]
+    pub mode_hotkey: Option<String>,
 }
 
 /// 弹窗字体的固定值（设置页已不再提供修改）。
@@ -329,6 +339,7 @@ impl Default for Config {
             panel_font: default_panel_font(),
             panel_font_size: default_panel_font_size(),
             diagnostics: false,
+            mode_hotkey: None,
         }
     }
 }
@@ -473,6 +484,11 @@ pub fn load() -> Config {
                 cfg.bar.dock_icon = px;
                 save(&cfg);
             }
+            // 快捷键默认值：老配置没有 hotkey 字段（None）的盒子，按顺序分到
+            // Alt+1、Alt+2…；用户主动清空的盒子存的是空串（Some("")），不会重分。
+            if ensure_default_hotkeys(&mut cfg) {
+                save(&cfg);
+            }
             return cfg;
         }
         // 配置损坏：留一份备份，避免用户数据无声丢失
@@ -496,7 +512,7 @@ pub fn load() -> Config {
 
 /// 首次运行的两个默认盒：名字沿用 0.9.33（「系统工具」「办公工具」）
 fn seed_default_boxes(c: &mut Config) {
-    for name in ["系统工具", "办公工具"] {
+    for (i, name) in ["系统工具", "办公工具"].into_iter().enumerate() {
         c.boxes.push(BoxConfig {
             id: format!("b{}", uuid::Uuid::new_v4().simple()),
             name: name.to_string(),
@@ -506,8 +522,47 @@ fn seed_default_boxes(c: &mut Config) {
             in_bar: false,
             icon: None,
             order: Vec::new(),
+            // 默认快捷键：第一个 Alt+1、第二个 Alt+2
+            hotkey: Some(format!("Alt+{}", i + 1)),
         });
     }
+}
+
+/// 下一个可用的默认快捷键：按顺序 Alt+1 … Alt+9，已被占用的跳过；
+/// 没有空位（比如已经有 9 个盒子都占了）返回空串（等于不分配）。
+fn next_default_hotkey(used: &[String]) -> String {
+    for n in 1..=9u32 {
+        let cand = format!("Alt+{n}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    String::new()
+}
+
+/// 给老配置里「没有写过 hotkey 字段」（None）的盒子按顺序补默认快捷键。
+///
+/// `Some("")` 是用户主动清空（点过 Backspace/Delete），不能当缺省再分配。
+/// 返回是否改动过配置（调用方决定要不要落盘）。
+fn ensure_default_hotkeys(cfg: &mut Config) -> bool {
+    let mut used: Vec<String> = cfg
+        .boxes
+        .iter()
+        .filter_map(|b| b.hotkey.clone())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let mut changed = false;
+    for b in cfg.boxes.iter_mut() {
+        if b.hotkey.is_none() {
+            let hk = next_default_hotkey(&used);
+            if !hk.is_empty() {
+                used.push(hk.clone());
+            }
+            b.hotkey = Some(hk);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 只读不迁移：把磁盘上的配置原样解析出来。
@@ -559,6 +614,13 @@ pub fn save(cfg: &Config) {
 /// 新建一个盒子（长条新增一个分段）
 pub fn add_box(cfg: &mut Config, name: &str) -> String {
     let id = format!("b{}", uuid::Uuid::new_v4().simple());
+    // 新盒子默认接着往后领一个没被占用的 Alt+N
+    let used: Vec<String> = cfg
+        .boxes
+        .iter()
+        .filter_map(|b| b.hotkey.clone())
+        .collect();
+    let hotkey = Some(next_default_hotkey(&used));
     cfg.boxes.push(BoxConfig {
         id: id.clone(),
         name: name.to_string(),
@@ -568,6 +630,7 @@ pub fn add_box(cfg: &mut Config, name: &str) -> String {
         in_bar: false,
         icon: None,
         order: Vec::new(),
+        hotkey,
     });
     save(cfg);
     id
@@ -1025,6 +1088,70 @@ mod tests {
         // id 必须唯一，否则两个盒子会共用同一个 boxes\<id> 目录
         assert_ne!(c.boxes[0].id, c.boxes[1].id);
         assert!(c.boxes.iter().all(|b| b.id.starts_with('b') && b.id.len() > 1));
+        // 默认按顺序分配 Alt+1、Alt+2
+        assert_eq!(c.boxes[0].hotkey.as_deref(), Some("Alt+1"));
+        assert_eq!(c.boxes[1].hotkey.as_deref(), Some("Alt+2"));
+    }
+
+    /// 老配置没有 hotkey 字段：载入时按顺序补，已占用的跳过；主动清空的不再分配
+    #[test]
+    fn 老配置按顺序补默认快捷键且尊重主动清空() {
+        let mut c = Config::default();
+        for id in ["a", "b", "c"] {
+            c.boxes.push(BoxConfig {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            });
+        }
+        c.boxes[1].hotkey = Some("Alt+1".into()); // 第二个占用了 Alt+1
+        assert!(ensure_default_hotkeys(&mut c));
+        assert_eq!(c.boxes[0].hotkey.as_deref(), Some("Alt+2"));
+        assert_eq!(c.boxes[1].hotkey.as_deref(), Some("Alt+1"));
+        assert_eq!(c.boxes[2].hotkey.as_deref(), Some("Alt+3"));
+        // 没有 None 了 → 再跑不改动
+        assert!(!ensure_default_hotkeys(&mut c));
+        // 用户主动清空（空串）不会被重新分配
+        c.boxes[0].hotkey = Some(String::new());
+        assert!(!ensure_default_hotkeys(&mut c));
+        assert_eq!(c.boxes[0].hotkey.as_deref(), Some(""));
+    }
+
+    /// 模式切换快捷键：默认留空，老配置没有这个键也读成 None；与盒子默认分配互不干扰
+    #[test]
+    fn 模式切换快捷键默认留空且独立于盒子分配() {
+        assert!(Config::default().mode_hotkey.is_none());
+        let old = r#"{"version":5,"boxes":[]}"#;
+        let c = parse_config(old).expect("老配置应能解析");
+        assert!(c.mode_hotkey.is_none());
+        let mut c = Config::default();
+        c.boxes.push(BoxConfig {
+            id: "a".into(),
+            name: "a".into(),
+            ..Default::default()
+        });
+        assert!(ensure_default_hotkeys(&mut c));
+        assert!(c.mode_hotkey.is_none());
+        c.mode_hotkey = Some("Ctrl+Alt+M".into());
+        let text = serde_json::to_string(&c).unwrap();
+        let back = parse_config(&text).unwrap();
+        assert_eq!(back.mode_hotkey.as_deref(), Some("Ctrl+Alt+M"));
+    }
+
+    #[test]
+    fn 新建盒子默认领下一个未占用的快捷键() {
+        let mut c = Config::default();
+        c.boxes.push(BoxConfig {
+            id: "a".into(),
+            name: "a".into(),
+            hotkey: Some("Alt+1".into()),
+            ..Default::default()
+        });
+        let used: Vec<String> = c.boxes.iter().filter_map(|b| b.hotkey.clone()).collect();
+        assert_eq!(next_default_hotkey(&used), "Alt+2");
+        // 1..9 全占满 → 没空位（空串 = 不分配）
+        let full: Vec<String> = (1..=9).map(|n| format!("Alt+{n}")).collect();
+        assert_eq!(next_default_hotkey(&full), "");
     }
 
     #[test]

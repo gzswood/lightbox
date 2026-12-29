@@ -65,6 +65,8 @@ enum Act {
     CopyItems,
     /// 从剪贴板粘贴进来
     PasteItems,
+    /// 手动刷新图标：丢掉缓存重新向 shell / 目标程序提取
+    RefreshIcons,
 }
 
 /// 菜单项。`disabled` 的项（比如「盒子名 / 共 N 个图标」这种抬头）画成灰的，
@@ -389,6 +391,7 @@ pub fn box_menu(idx: usize) {
             config::remove_box(&mut g, &id);
             drop(g);
             crate::bar::refresh();
+            crate::hotkey::refresh();
         }
         Some(Act::Exit) => {
             crate::app::quit();
@@ -399,7 +402,7 @@ pub fn box_menu(idx: usize) {
 
 /// 切换主界面模式（`true` = Dock 模式，`false` = 任务栏模式）。
 /// 已经是目标模式就什么都不做 —— 菜单里两项是互斥的，点到当前项不该再刷一次。
-fn set_desktop_mode(desktop: bool) {
+pub fn set_desktop_mode(desktop: bool) {
     let mut g = app().cfg.lock().unwrap();
     if g.bar.desktop == desktop {
         return;
@@ -417,13 +420,22 @@ fn set_desktop_mode(desktop: bool) {
         }
     }
     config::save(&g);
+    let bar = g.bar.clone();
     drop(g);
     crate::bar::refresh();
+    // 设置页开着的话，把草稿里的模式同步过来，免得随后点「应用」又把模式改回去
+    crate::settings::sync_bar_mode(&bar);
     log::info(if desktop {
         "已切换到 Dock 模式"
     } else {
         "已切换到任务栏模式"
     });
+}
+
+/// 模式切换（菜单 / 快捷键共用）：任务栏模式 ⇄ Dock 模式
+pub fn toggle_desktop_mode() {
+    let cur = app().cfg.lock().unwrap().bar.desktop;
+    set_desktop_mode(!cur);
 }
 
 /// 切换开机自启（盒子和托盘菜单共用）
@@ -527,6 +539,7 @@ pub fn add_box() {
     config::add_box(&mut g, &name);
     drop(g);
     crate::bar::refresh();
+    crate::hotkey::refresh();
     // 新盒子在长条末尾，滚过去让它露出来
     crate::bar::scroll_to_end();
 }
@@ -547,6 +560,7 @@ pub fn panel_header_menu(box_id: &str, with_paste: bool) {
         );
         menu.push(sep());
     }
+    menu.push(item("刷新图标", Act::RefreshIcons));
     menu.push(item("按名称排序", Act::SortByName));
     menu.push(item("解散收纳盒", Act::DissolveBox));
     let picked = popup(&menu);
@@ -559,6 +573,7 @@ pub fn panel_header_menu(box_id: &str, with_paste: bool) {
             crate::panel::reload();
             log::info(&format!("盒子 {box_id} 已按名称排序"));
         }
+        Some(Act::RefreshIcons) => refresh_box_icons(box_id),
         Some(Act::DissolveBox) => {
             if count == 0 {
                 return;
@@ -606,6 +621,7 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
         menu.push(item("重命名", Act::RenameItem).icon(MenuGlyph::Rename));
     }
     menu.push(item("复制", Act::CopyItems).icon(MenuGlyph::Copy));
+    menu.push(item("刷新图标", Act::RefreshIcons));
     menu.push(sep());
     if n > 1 {
         menu.push(item(format!("放回桌面（{n}）"), Act::RestoreToDesktop));
@@ -766,10 +782,32 @@ pub fn items_menu(box_id: &str, items: &[Item]) {
                 Err(e) => log::info(&format!("复制失败：{e}")),
             }
         }
+        Some(Act::RefreshIcons) => {
+            // 只刷新右键选中的这几个图标（用户改了哪个快捷方式的图标就点哪个）
+            let paths: Vec<std::path::PathBuf> = items
+                .iter()
+                .map(|it| std::path::PathBuf::from(&it.path))
+                .collect();
+            let cleared = crate::icons::invalidate_paths(&paths);
+            crate::panel::reload();
+            log::info(&format!(
+                "刷新图标：清掉 {cleared} 条缓存，重新提取 {n} 个图标"
+            ));
+        }
         // 图标菜单里已经没有「粘贴」了，留着这个分支只是为了让 match 覆盖整个枚举
         Some(Act::PasteItems) => {}
         _ => {}
     }
+}
+
+/// 重新提取某个盒子里全部图标的缓存（面板「更多」按钮 / 空白处右键 → 刷新图标）
+fn refresh_box_icons(box_id: &str) {
+    let dir = config::box_dir(box_id);
+    let cleared = crate::icons::invalidate_under(&dir);
+    crate::panel::reload();
+    log::info(&format!(
+        "刷新盒子 {box_id} 全部图标：清掉 {cleared} 条缓存，重新提取"
+    ));
 }
 
 /// 把剪贴板里的快捷方式粘贴进盒子（图标右键菜单和面板空白处菜单共用）。

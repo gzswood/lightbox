@@ -17,7 +17,7 @@
 //! 都看不见，实测过）。盒子名要支持中文输入就必须用真正的 EDIT，所以走普通窗口。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -34,21 +34,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    LoadCursorW, RegisterClassW, SendMessageW, SetCursor, KillTimer, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HICON, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_HAND, SM_CXICON, SM_CXSMICON,
+    CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
+    KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, GWLP_WNDPROC, HC_ACTION, HHOOK, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, KBDLLHOOKSTRUCT, SM_CXICON, SM_CXSMICON,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_RESTORE,
     SW_SHOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND,
-    WM_KEYDOWN,
+    WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON,
     WM_SETTEXT,
-    WM_SYSCOMMAND, WM_TIMER, SC_CLOSE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, SC_CLOSE,
     WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
 };
@@ -152,6 +153,17 @@ const DSCROLL_W: f32 = 5.0;
 /// 行内「解散 / 删除」按钮宽度。88 是去掉描边后按 11px 字重新量的：
 /// 5 个汉字约 55，两侧各留 16，视觉上不再顶到边。
 const DROWBTN_W: f32 = 88.0;
+/// 快捷键页：表头行高与每行高度（逻辑像素）
+const HOTKEY_HEADER_H: f32 = 34.0;
+const HOTKEY_ROW_H: f32 = 42.0;
+/// 录制快捷键时挂在窗口上的键盘钩子（同一时刻只有一个）。
+/// 钩子回调里只读原子量，绝不去碰互斥锁 —— 钩子跑在 UI 线程消息循环里，
+/// 一旦和 UI 线程抢锁，整个键盘和界面都会卡死。
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 录制期间按下的修饰键位（bit0 Ctrl / bit1 Alt / bit2 Shift / bit3 Win）。
+/// 钩子自己增减，不去读 `GetAsyncKeyState` —— 修饰键按下已被吞掉，系统状态可能是 0。
+static CAPTURE_MODS: AtomicU32 = AtomicU32::new(0);
 /// 关于页顶部那块信息卡片（绝对坐标，整页会被 `content_shift` 平移到内容区顶）：
 /// 卡顶 72、高 92，名称行 93、简介行 123 —— 上下留白各 21，两行之间 10。
 const DABOUT_CARD_TOP: f32 = 72.0;
@@ -173,6 +185,19 @@ const DLOGO: f32 = 110.0;
 const DLOGO_LIFT: f32 = 14.0;
 /// 盒子动画定时器（16ms ≈ 60fps）。只在动画期间存在，静止时 KillTimer。
 const TIMER_LOGO: usize = 2;
+
+/// 快捷键录制的键盘钩子把状态投回设置窗口。
+/// wParam：0 = 取消（Esc），2 = 按下主键后的组合键，3 = 修饰键状态变化（实时显示用）；
+/// lParam：wParam=2 时是 mods（bit0 Ctrl / bit1 Alt / bit2 Shift / bit3 Win）<< 16 | vk，
+///         wParam=3 时是当前按住的修饰键位。
+const WM_HOTKEY_CAPTURE: u32 = 0x8000 + 0x31;
+
+/// 快捷键页最后一行「模式切换」的目标 id（不是收纳盒，收纳盒 id 都以 b 开头）
+const MODE_HOTKEY_TARGET: &str = "__lightbox_mode__";
+
+/// 录制快捷键时挂的全局键盘钩子（同一时刻只有一个）。
+/// 存成 `usize`：`HHOOK` 内部是裸指针，不能直接放进 static Mutex（不是 Send）。
+static CAPTURE_HOOK: Mutex<Option<usize>> = Mutex::new(None);
 /// 一次开合动画的总时长（毫秒）。超了就把时钟停掉。
 const LOGO_TOTAL: f32 = 320.0;
 /// 从盒子里吐出来的那串字母（逐个画，才能各自飞）
@@ -202,10 +227,19 @@ enum Tab {
     Main,
     Look,
     Features,
+    /// 快捷键：每个收纳盒的开盒组合键单独一页管理
+    Hotkeys,
     About,
 }
 
-const TABS: [Tab; 5] = [Tab::Boxes, Tab::Main, Tab::Look, Tab::Features, Tab::About];
+const TABS: [Tab; 6] = [
+    Tab::Boxes,
+    Tab::Main,
+    Tab::Look,
+    Tab::Hotkeys,
+    Tab::Features,
+    Tab::About,
+];
 
 impl Tab {
     fn label(self) -> &'static str {
@@ -214,6 +248,7 @@ impl Tab {
             Tab::Main => "主界面模式",
             Tab::Look => "外观",
             Tab::Features => "功能设置",
+            Tab::Hotkeys => "快捷键",
             Tab::About => "关于",
         }
     }
@@ -238,6 +273,12 @@ enum Hit {
     BoxRow(usize),
     BoxIcon(usize),
     BoxName(usize),
+    /// 快捷键页：按键绑定单元格（点一下变成输入框开始录制）
+    HotkeyBind(usize),
+    /// 快捷键页：录制中的「确定」按钮
+    HotkeyConfirm(usize),
+    /// 快捷键页：右侧「清除」按钮（把该盒子的快捷键清空为未设置）
+    HotkeyClear(usize),
     /// 行内「解散收纳盒」：图标放回桌面，盒子留着
     BoxDissolve(usize),
     /// 行内「删除收纳盒」：只有空盒子能删
@@ -399,6 +440,86 @@ struct Colors {
     sunken: (u8, u8, u8),
 }
 
+/// 快捷键页正在录制的一行（点按键绑定单元格后进入）
+#[derive(Clone)]
+struct HotkeyEdit {
+    /// 目标：收纳盒 id，或 `MODE_HOTKEY_TARGET`（模式切换）
+    target: String,
+    /// 输入框里已经按下的组合键（还没点「确定」）
+    pending: Option<crate::hotkey::Combo>,
+    /// 当前按住的修饰键位（bit0 Ctrl / bit1 Alt / bit2 Shift / bit3 Win）：
+    /// 还没按主键时就靠它把「正在按的修饰键」实时显示在输入框里
+    held: u32,
+    /// 最近一次校验失败的提示（显示在页脚左侧）
+    err: Option<String>,
+}
+
+impl HotkeyEdit {
+    /// 输入框里当前要显示的文字（None = 灰色占位「按下快捷键」）
+    fn preview(&self) -> Option<String> {
+        if self.held != 0 {
+            // 正按着修饰键、还没按主键（或换了新的修饰键组合）：
+            // 直接显示按住的修饰键，松开 / 按下都能立刻在输入框里看到反应
+            let same_as_pending = self
+                .pending
+                .as_ref()
+                .is_some_and(|c| c.mods_bits() == self.held);
+            if !same_as_pending {
+                return Some(format!("{}+…", crate::hotkey::mods_label(self.held)));
+            }
+        }
+        self.pending.as_ref().map(|c| c.display())
+    }
+}
+
+/// 快捷键页所有可绑定项（收纳盒按顺序 + 末尾「模式切换」）：
+/// (目标 id, 冲突提示里的称呼, 当前绑定)
+fn hotkey_targets(cfg: &config::Config) -> Vec<(String, String, Option<String>)> {
+    let mut v: Vec<(String, String, Option<String>)> = cfg
+        .boxes
+        .iter()
+        .map(|b| (b.id.clone(), format!("收纳盒「{}」", b.name), b.hotkey.clone()))
+        .collect();
+    v.push((
+        MODE_HOTKEY_TARGET.to_string(),
+        "「模式切换」".to_string(),
+        cfg.mode_hotkey.clone(),
+    ));
+    v
+}
+
+/// 快捷键页第 i 行的目标 id（0..boxes.len() 是收纳盒，最后一个下标是模式切换）
+fn hotkey_target_at(cfg: &config::Config, i: usize) -> Option<String> {
+    if i < cfg.boxes.len() {
+        Some(cfg.boxes[i].id.clone())
+    } else if i == cfg.boxes.len() {
+        Some(MODE_HOTKEY_TARGET.to_string())
+    } else {
+        None
+    }
+}
+
+/// 读某个目标当前的快捷键配置（None / 空串 = 未设置）
+fn hotkey_of_target(cfg: &config::Config, target: &str) -> Option<String> {
+    if target == MODE_HOTKEY_TARGET {
+        cfg.mode_hotkey.clone()
+    } else {
+        cfg.boxes
+            .iter()
+            .find(|b| b.id == target)
+            .and_then(|b| b.hotkey.clone())
+    }
+}
+
+/// 把某个目标的快捷键写进配置草稿（`Some("")` = 主动清空，重启后不再自动分配）
+fn set_hotkey_of(cfg: &mut config::Config, target: &str, value: String) {
+    if target == MODE_HOTKEY_TARGET {
+        cfg.mode_hotkey = Some(value);
+    } else if let Some(b) = cfg.boxes.iter_mut().find(|b| b.id == target) {
+        b.hotkey = Some(value);
+    }
+}
+
 struct Settings {
     hwnd: Option<HWND>,
     tab: Tab,
@@ -425,6 +546,8 @@ struct Settings {
     edit: Option<HWND>,
     /// 正在改名字的盒子 id
     editing: Option<String>,
+    /// 正在编辑（录制）快捷键的那一行
+    hotkey_edit: Option<HotkeyEdit>,
     brush: Option<HBRUSH>,
     font: Option<HFONT>,
     /// 自己造的窗口图标（标题栏那两枚 HICON），换掉时要 DestroyIcon
@@ -434,6 +557,9 @@ struct Settings {
 }
 
 static STATE: OnceLock<Mutex<Settings>> = OnceLock::new();
+
+/// 设置页是否开着（原子量，供面板钩子线程无锁让路）
+static OPEN: AtomicBool = AtomicBool::new(false);
 
 // 全部状态只在主线程里读写（窗口消息都在主线程），HWND 只是句柄。
 unsafe impl Send for Settings {}
@@ -456,6 +582,7 @@ fn state() -> &'static Mutex<Settings> {
             drag_win: None,
             edit: None,
             editing: None,
+            hotkey_edit: None,
             brush: None,
             font: None,
             icons: Vec::new(),
@@ -503,6 +630,7 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
             return;
         }
         // 已经开着就只切页，别把用户改了一半的草稿丢掉
+        cancel_hotkey_edit();
         let mut s = state().lock().unwrap();
         if let Some(id) = box_id {
             if let Some(i) = s.draft.boxes.iter().position(|b| b.id == id) {
@@ -561,6 +689,7 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
         s.hover = None;
         s.drag_win = None;
         s.editing = None;
+        s.hotkey_edit = None;
     }
 
     let hwnd = match create_window(scale) {
@@ -571,6 +700,7 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
         }
     };
     state().lock().unwrap().hwnd = Some(hwnd);
+    OPEN.store(true, Ordering::Release);
     if let Some(cache) = ICON_CACHE.get() {
         cache.lock().unwrap().clear();
     }
@@ -586,13 +716,16 @@ fn open_inner(box_id: Option<&str>, want_tab: Tab) {
 
 /// 关掉设置窗口（未应用的改动直接丢弃）
 pub fn close() {
+    OPEN.store(false, Ordering::Release);
     // 调色板开着的话先收掉（它会把「加深」状态一起恢复）
     crate::picker::close();
+    stop_capture_hook();
     let (hwnd, brush, font) = {
         let mut s = state().lock().unwrap();
         let h = s.hwnd.take();
         s.edit = None;
         s.editing = None;
+        s.hotkey_edit = None;
         s.hover = None;
         s.drag_win = None;
         let b = s.brush.take();
@@ -616,6 +749,11 @@ pub fn close() {
 /// 设置窗口开着吗
 pub fn is_open() -> bool {
     state().lock().unwrap().hwnd.is_some()
+}
+
+/// 设置窗口开着吗（原子量版，供钩子线程无锁判断）
+pub fn is_open_fast() -> bool {
+    OPEN.load(Ordering::Acquire)
 }
 
 /// 设置窗口句柄（没开着就是 `None`）。
@@ -798,6 +936,44 @@ fn dock_px_x(px: u32, tl: i32, tr: i32) -> i32 {
     tl + ((tr - tl) as f32 * t).round() as i32
 }
 
+/// 快捷键页三列的位置（绘制、命中、点击共用同一套坐标）
+#[derive(Clone, Copy)]
+struct HotkeyCols {
+    col1_l: i32,
+    col1_r: i32,
+    bind_l: i32,
+    bind_w: i32,
+    ok_l: i32,
+    ok_w: i32,
+    hint_l: i32,
+    del_l: i32,
+    del_r: i32,
+}
+
+fn hotkey_cols(cx: i32, cr: i32, scale: f32) -> HotkeyCols {
+    let r = |v: f32| (v * scale).round() as i32;
+    let col1_l = cx + r(8.0);
+    // 「按键绑定」列往右挪到内容列中间偏右，均衡利用页面宽度；
+    // 录制时输入框 + 确定 + ESC取消 刚好排到卡片右沿（那一行不画清除按钮）。
+    let bind_l = cx + r(232.0);
+    let bind_w = r(124.0);
+    let ok_l = bind_l + bind_w + r(8.0);
+    let ok_w = r(46.0);
+    let hint_l = ok_l + ok_w + r(8.0);
+    let del_l = cr - r(56.0);
+    HotkeyCols {
+        col1_l,
+        col1_r: bind_l - r(14.0),
+        bind_l,
+        bind_w,
+        ok_l,
+        ok_w,
+        hint_l,
+        del_l,
+        del_r: cr,
+    }
+}
+
 fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -> Layout {
     let r = |v: f32| (v * scale).round() as i32;
     let w = r(DW);
@@ -945,6 +1121,76 @@ fn layout(scale: f32, tab: Tab, box_count: usize, page: i32, has_update: bool) -
 
             // 整页滚动条：盒子多到装不下才出现，贴在窗口右边缘，不随内容滚动
             let content_h = (box_count as i32) * row_h + r(DADD_BLOCK_H);
+            let view_h = bottom - top;
+            if content_h > view_h {
+                let track = RECT {
+                    left: w - r(10.0),
+                    top,
+                    right: w - r(10.0) + r(DSCROLL_W),
+                    bottom,
+                };
+                let th = ((view_h as f32) * (view_h as f32) / (content_h as f32)).round() as i32;
+                let th = th.max(r(32.0)).min(view_h);
+                let max_page = content_h - view_h;
+                let span = view_h - th;
+                let used = page.clamp(0, max_page);
+                let ty = top + (span as f32 * used as f32 / max_page as f32).round() as i32;
+                let thumb = RECT {
+                    left: track.left,
+                    top: ty,
+                    right: track.right,
+                    bottom: ty + th,
+                };
+                hits.push((Hit::Scrollbar, track));
+                scrollbar = Some((track, thumb));
+            }
+        }
+        Tab::Hotkeys => {
+            let (top, bottom) = content_band(scale);
+            let header_h = r(HOTKEY_HEADER_H);
+            let row_h = r(HOTKEY_ROW_H);
+            let hx = hotkey_cols(cx, cr, scale);
+            // 每个收纳盒一行 + 末尾「模式切换」一行
+            let row_count = box_count + 1;
+            for i in 0..row_count {
+                let y = top + header_h + (i as i32) * row_h - page;
+                let row = RECT {
+                    left: cx - r(8.0),
+                    top: y,
+                    right: cr + r(8.0),
+                    bottom: y + row_h,
+                };
+                rows.push(row);
+                hits.push((
+                    Hit::HotkeyBind(i),
+                    RECT {
+                        left: hx.bind_l,
+                        top: y + r(7.0),
+                        right: hx.bind_l + hx.bind_w,
+                        bottom: y + r(35.0),
+                    },
+                ));
+                hits.push((
+                    Hit::HotkeyConfirm(i),
+                    RECT {
+                        left: hx.ok_l,
+                        top: y + r(8.0),
+                        right: hx.ok_l + hx.ok_w,
+                        bottom: y + r(34.0),
+                    },
+                ));
+                hits.push((
+                    Hit::HotkeyClear(i),
+                    RECT {
+                        left: hx.del_l,
+                        top: y + r(2.0),
+                        right: hx.del_r,
+                        bottom: y + row_h - r(2.0),
+                    },
+                ));
+            }
+            // 行数多到装不下时显示整页滚动条（与收纳盒页同一套算法）
+            let content_h = header_h + (row_count as i32) * row_h + r(10.0);
             let view_h = bottom - top;
             if content_h > view_h {
                 let track = RECT {
@@ -1203,6 +1449,27 @@ fn clickable(h: Hit) -> bool {
         Hit::BoxDown(i) => i + 1 < count,
         // 空盒子没有图标可放回桌面，按钮置灰（点下去也不会有任何反应）
         Hit::BoxDissolve(i) => ids.get(i).is_some_and(|id| config::count_items(id) > 0),
+        // 「确定」只在那一行正处于录制中时才有意义（平时那里是空白）
+        Hit::HotkeyConfirm(i) => {
+            let s = state().lock().unwrap();
+            let target = hotkey_target_at(&s.draft, i);
+            s.hotkey_edit
+                .as_ref()
+                .is_some_and(|e| Some(&e.target) == target.as_ref())
+        }
+        // 还没绑定快捷键的项，「清除」是灰的；正在录制的那一行没有清除按钮
+        Hit::HotkeyClear(i) => {
+            let s = state().lock().unwrap();
+            match hotkey_target_at(&s.draft, i) {
+                Some(target)
+                    if !s.hotkey_edit.as_ref().is_some_and(|e| e.target == target) =>
+                {
+                    hotkey_of_target(&s.draft, &target)
+                        .is_some_and(|h| !h.trim().is_empty())
+                }
+                _ => false,
+            }
+        }
         // 更新进行中：检查更新没意义，更新按钮在校验/换文件阶段也不能再点
         Hit::CheckUpdate => !crate::updater::is_working(),
         Hit::Download => !matches!(
@@ -1222,7 +1489,8 @@ fn clickable(h: Hit) -> bool {
 ///
 /// 窗口还没建出来时按鼠标位置算（窗口就开在鼠标那儿）。
 fn display_scale() -> f32 {
-    if let Some(h) = state().lock().unwrap().hwnd {
+    let hwnd_now = state().lock().unwrap().hwnd;
+    if let Some(h) = hwnd_now {
         let dpi = unsafe { GetDpiForWindow(h) };
         if dpi > 0 {
             return dpi as f32 / 96.0;
@@ -1281,6 +1549,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_ACTIVATE => {
+            // 窗口失活（点了别的窗口 / 切到别的程序）：正在录制的快捷键取消，
+            // 别让键盘钩子继续吞按键
+            if (wp.0 & 0xffff) as u32 == 0 {
+                cancel_hotkey_edit();
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_LBUTTONDOWN => {
             on_mouse_down(hwnd, x_of(lp), y_of(lp));
             LRESULT(0)
@@ -1300,7 +1576,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_KEYDOWN => {
             let vk = (wp.0 & 0xffff) as u32;
             if vk == VK_ESCAPE.0 as u32 {
-                close();
+                // 录制中按 Esc = 取消本次录制（不是关掉设置窗）
+                if state().lock().unwrap().hotkey_edit.is_some() {
+                    cancel_hotkey_edit();
+                } else {
+                    close();
+                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -1351,9 +1632,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_DESTROY => {
+            OPEN.store(false, Ordering::Release);
+            stop_capture_hook();
             let icons = {
                 let mut s = state().lock().unwrap();
                 s.hwnd = None;
+                s.hotkey_edit = None;
                 // 窗口可能在动画半途被关掉：把时钟和悬停清干净，
                 // 不然下次打开会停在半空中的一帧上（定时器已经没了，永远动不了）
                 s.logo.clock = None;
@@ -1371,6 +1655,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = DestroyIcon(h);
                 }
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY_CAPTURE => {
+            finish_hotkey_capture(hwnd, wp.0 as u32, lp.0 as u32);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1705,6 +1993,7 @@ fn paint(hwnd: HWND) {
         hover,
         selected,
         editing,
+        hotkey_edit,
         draft,
         orig,
         auto_on,
@@ -1719,6 +2008,7 @@ fn paint(hwnd: HWND) {
             s.hover,
             s.selected,
             s.editing.clone(),
+            s.hotkey_edit.clone(),
             s.draft.clone(),
             s.orig.clone(),
             s.autostart,
@@ -1832,6 +2122,15 @@ fn paint(hwnd: HWND) {
             Tab::Main => paint_main(&mut g, &c, &lay, &col, &draft, hover),
             Tab::Look => paint_look(&mut g, &c, &lay, &col, &draft, hover),
             Tab::Features => paint_features(&mut g, &c, &lay, &col, &draft, hover, auto_on),
+            Tab::Hotkeys => paint_hotkeys(
+                &mut g,
+                &c,
+                &lay,
+                &col,
+                &draft,
+                hover,
+                hotkey_edit.as_ref(),
+            ),
             Tab::About => paint_about(
                 &mut g,
                 &c,
@@ -1853,7 +2152,17 @@ fn paint(hwnd: HWND) {
         // —— 页脚 ——
         let fy = ch - r(DFOOT);
         g.hline(c.sx, cw, fy, col.line);
-        if is_dirty {
+        let hk_err = hotkey_edit.as_ref().and_then(|e| e.err.clone());
+        if let Some(msg) = hk_err {
+            // 快捷键校验没通过：把原因写在页脚左侧（比挤在行内更清楚）
+            let avail = hit_rect(&lay, Hit::Apply)
+                .map(|a| a.left - r(12.0) - c.cx)
+                .unwrap_or(r(220.0))
+                .max(r(80.0));
+            g.font(r(11.0), false);
+            let shown = ui::ellipsize(&msg, avail, |s| g.text_w(s));
+            g.text(c.cx, fy, avail, r(DFOOT), &shown, (0xDC, 0x3F, 0x3F), Align::Left);
+        } else if is_dirty {
             g.font(r(11.0), false);
             g.text(
                 c.cx,
@@ -1884,6 +2193,7 @@ fn paint(hwnd: HWND) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_boxes(
     g: &mut Gfx,
     c: &Ctx,
@@ -3109,8 +3419,274 @@ fn draw_button(
     g.text(x, y, w, h, label, text, Align::Center);
 }
 
-/// 列表行里的「解散收纳盒 / 删除收纳盒」：细描边小按钮，
-/// 嵌在 42 高的行里只占 26，颜色比正文略淡，不抢名字的注意力。
+/// 快捷键页：一列功能、一列按键绑定（点一下变输入框）、一列清除
+fn paint_hotkeys(
+    g: &mut Gfx,
+    c: &Ctx,
+    lay: &Layout,
+    col: &Colors,
+    draft: &config::Config,
+    hover: Option<Hit>,
+    edit: Option<&HotkeyEdit>,
+) {
+    let r = |v: f32| c.r(v);
+    let (top, bottom) = content_band(c.scale);
+    let hx = hotkey_cols(c.cx, c.cr, c.scale);
+    // 白色卡片底，和侧栏 / 页面底色分开
+    let card = theme::mix(col.bg, (255, 255, 255), 0.78);
+    g.fill_round_aa(
+        c.cx - r(10.0),
+        top,
+        (c.cr - c.cx) + r(20.0),
+        bottom - top,
+        r(10.0),
+        card,
+    );
+
+    let header_h = r(HOTKEY_HEADER_H);
+    g.font(r(11.0), false);
+    g.text(
+        hx.col1_l,
+        top,
+        hx.col1_r - hx.col1_l,
+        header_h,
+        "功能",
+        col.muted,
+        Align::Left,
+    );
+    g.text(
+        hx.bind_l,
+        top,
+        hx.bind_w,
+        header_h,
+        "按键绑定",
+        col.muted,
+        Align::Left,
+    );
+    g.text(
+        hx.del_l,
+        top,
+        hx.del_r - hx.del_l,
+        header_h,
+        "清除",
+        col.muted,
+        Align::Center,
+    );
+    g.hline(c.cx - r(2.0), c.cr + r(2.0), top + header_h - 1, col.line);
+
+    // 每个收纳盒一行，最后一行是「模式切换」
+    let targets = hotkey_targets(draft);
+    for (i, row) in lay.rows.iter().enumerate() {
+        let Some((target, item_label, hotkey)) = targets.get(i) else {
+            continue;
+        };
+        let editing = edit.filter(|e| &e.target == target);
+        let hover_bind = hover == Some(Hit::HotkeyBind(i));
+        let hover_clear = hover == Some(Hit::HotkeyClear(i));
+        if editing.is_some() || hover_bind || hover_clear {
+            g.fill_round_aa(
+                row.left + r(4.0),
+                row.top + r(2.0),
+                row.right - row.left - r(8.0),
+                row.bottom - row.top - r(4.0),
+                r(6.0),
+                theme::mix(card, col.fg, if editing.is_some() { 0.05 } else { 0.035 }),
+            );
+        }
+
+        // 第一列：功能（「模式切换」那一行用不带引号的短名）
+        g.font(r(12.0), false);
+        let title = if target == MODE_HOTKEY_TARGET {
+            "模式切换"
+        } else {
+            item_label.as_str()
+        };
+        let tw = (hx.col1_r - hx.col1_l).max(r(20.0));
+        let shown = ui::ellipsize(title, tw, |s| g.text_w(s));
+        g.text(
+            hx.col1_l,
+            row.top,
+            tw,
+            row.bottom - row.top,
+            &shown,
+            col.fg,
+            Align::Left,
+        );
+
+        // 第二列：按键绑定
+        if let Some(ed) = editing {
+            let field = RECT {
+                left: hx.bind_l,
+                top: row.top + r(7.0),
+                right: hx.bind_l + hx.bind_w,
+                bottom: row.top + r(35.0),
+            };
+            let fw = field.right - field.left;
+            let fh = field.bottom - field.top;
+            let border = if ed.err.is_some() {
+                (0xDC, 0x3F, 0x3F)
+            } else {
+                col.accent
+            };
+            g.fill_round_aa(field.left, field.top, fw, fh, r(6.0), theme::SNOW);
+            g.stroke_round_aa(field.left, field.top, fw, fh, r(6.0), border, 1);
+            g.font(r(11.0), false);
+            let (txt, color) = match ed.preview() {
+                Some(s) => (s, col.fg),
+                None => ("按下快捷键".to_string(), theme::muted_on(theme::SNOW)),
+            };
+            let iw = (fw - r(16.0)).max(r(20.0));
+            let shown = ui::ellipsize(&txt, iw, |s| g.text_w(s));
+            g.text(
+                field.left + r(8.0),
+                field.top,
+                iw,
+                fh,
+                &shown,
+                color,
+                Align::Left,
+            );
+
+            let okr = RECT {
+                left: hx.ok_l,
+                top: row.top + r(8.0),
+                right: hx.ok_l + hx.ok_w,
+                bottom: row.top + r(34.0),
+            };
+            draw_button(g, c, col, okr, "确定", 2, hover == Some(Hit::HotkeyConfirm(i)));
+
+            g.font(r(10.0), false);
+            // 录制中这一行不画清除按钮，提示直接排到卡片右沿
+            let hw = (hx.del_r - r(4.0) - hx.hint_l).max(r(20.0));
+            g.text(
+                hx.hint_l,
+                row.top,
+                hw,
+                row.bottom - row.top,
+                "ESC取消",
+                col.muted,
+                Align::Left,
+            );
+        } else {
+            let label = hotkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            draw_binding_pill(g, c, col, hx.bind_l, *row, hx.bind_w, label, hover_bind, card);
+
+            // 第三列：清除这一项的快捷键绑定（功能本身不动）
+            let can_clear = label.is_some();
+            draw_clear_button(
+                g,
+                c,
+                col,
+                RECT {
+                    left: hx.del_l,
+                    top: row.top + r(2.0),
+                    right: hx.del_r,
+                    bottom: row.top + r(40.0),
+                },
+                hover_clear,
+                can_clear,
+            );
+        }
+
+        // 行分隔线
+        g.hline(c.cx - r(2.0), c.cr + r(2.0), row.bottom - 1, col.line);
+    }
+}
+
+/// 按键绑定胶囊：已设置显示组合键，未设置显示灰色「未设置」
+fn draw_binding_pill(
+    g: &mut Gfx,
+    c: &Ctx,
+    col: &Colors,
+    x: i32,
+    row: RECT,
+    max_w: i32,
+    label: Option<&str>,
+    hot: bool,
+    card: (u8, u8, u8),
+) {
+    let r = |v: f32| c.r(v);
+    g.font(r(11.0), false);
+    let text = label.unwrap_or("未设置");
+    let tw = g.text_w(text);
+    let w = (tw + r(18.0)).clamp(r(56.0), max_w);
+    let h = r(28.0);
+    let y = row.top + (row.bottom - row.top - h) / 2;
+    let bg = match (label.is_some(), hot) {
+        (true, true) => theme::mix(card, col.accent, 0.20),
+        (true, false) => theme::mix(card, col.accent, 0.10),
+        (false, true) => theme::mix(card, col.fg, 0.10),
+        (false, false) => theme::mix(card, col.fg, 0.05),
+    };
+    g.fill_round_aa(x, y, w, h, r(6.0), bg);
+    if label.is_some() && hot {
+        g.stroke_round_aa(x, y, w, h, r(6.0), theme::mix(card, col.accent, 0.45), 1);
+    }
+    let fg = if label.is_some() {
+        col.fg
+    } else {
+        col.muted
+    };
+    let shown = ui::ellipsize(text, w - r(10.0), |s| g.text_w(s));
+    g.text(x, y, w, h, &shown, fg, Align::Center);
+}
+
+/// 第三列：垃圾桶图标（清除快捷键绑定）
+fn draw_trash(g: &mut Gfx, c: &Ctx, cx: i32, cy: i32, color: (u8, u8, u8)) {
+    let r = |v: f32| c.r(v);
+    let w = r(12.0).max(8);
+    let h = r(13.0).max(9);
+    let x = cx - w / 2;
+    let y = cy - h / 2;
+    let t = r(1.4).max(1);
+    // 盖与提手
+    g.fill_rect(x - r(1.0), y + r(1.0), w + r(2.0), t, color);
+    g.fill_rect(cx - w / 6, y - r(0.5), (w / 3).max(3), t, color);
+    // 桶身
+    g.stroke_round_aa(x, y + r(4.0), w, h - r(4.0), r(2.0), color, t);
+    // 两条竖线
+    let top = y + r(6.5);
+    let bot = y + h - r(2.5);
+    let vh = (bot - top).max(1);
+    g.fill_rect(cx - w / 5 - t / 2, top, t, vh, color);
+    g.fill_rect(cx + w / 5 - t / 2, top, t, vh, color);
+}
+
+fn draw_clear_button(
+    g: &mut Gfx,
+    c: &Ctx,
+    col: &Colors,
+    rect: RECT,
+    hot: bool,
+    enabled: bool,
+) {
+    let r = |v: f32| c.r(v);
+    let (x, y) = (rect.left, rect.top);
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let hot = hot && enabled;
+    if hot {
+        g.fill_round_aa(
+            x + r(8.0),
+            y + r(4.0),
+            w - r(16.0),
+            h - r(8.0),
+            r(6.0),
+            theme::mix(col.bg, (0xDC, 0x3F, 0x3F), 0.12),
+        );
+    }
+    let color = if !enabled {
+        theme::mix(col.bg, col.fg, 0.26)
+    } else if hot {
+        (0xDC, 0x3F, 0x3F)
+    } else {
+        theme::mix(col.bg, col.fg, 0.60)
+    };
+    draw_trash(g, c, x + w / 2, y + h / 2, color);
+}
+
 fn draw_row_button(
     g: &mut Gfx,
     c: &Ctx,
@@ -3335,7 +3911,36 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let scale = display_scale();
     // 点别处 = 结束改名 / 字体输入（没在编辑时是空操作）
     commit_inline_edit();
-    let Some(hit) = hit_at(x, y, scale) else {
+    let hit = hit_at(x, y, scale);
+    // 正在录制快捷键时的点击：
+    //   点本行「确定」= 提交；点本行输入框 = 继续录；
+    //   点别处 = 取消本次录制，然后照常处理这次点击（点击新一行的输入框则直接录新行）。
+    // 注意：锁必须只在一条语句里拿完就放，绝不能持锁再调 cancel（会自死锁）。
+    let edit_idx = {
+        let s = state().lock().unwrap();
+        s.hotkey_edit.as_ref().and_then(|e| {
+            hotkey_targets(&s.draft)
+                .iter()
+                .position(|(id, _, _)| id == &e.target)
+        })
+    };
+    if let Some(ei) = edit_idx {
+        match hit {
+            Some(Hit::HotkeyConfirm(j)) if j == ei => {
+                confirm_hotkey_edit(j);
+                return;
+            }
+            Some(Hit::HotkeyBind(j)) if j == ei => return,
+            _ => {
+                cancel_hotkey_edit();
+                if let Some(Hit::HotkeyBind(j)) = hit {
+                    start_hotkey_edit(j);
+                    return;
+                }
+            }
+        }
+    }
+    let Some(hit) = hit else {
         // 左栏空白处还能拖窗口（标题栏已经能拖了，这儿只是顺手）
         if x < (DSIDEBAR * scale).round() as i32 {
             start_window_drag(hwnd);
@@ -3347,6 +3952,7 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     }
     match hit {
         Hit::Nav(t) => {
+            cancel_hotkey_edit();
             {
                 let mut s = state().lock().unwrap();
                 s.tab = t;
@@ -3360,6 +3966,9 @@ fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             select_box(i);
             start_edit(i);
         }
+        Hit::HotkeyBind(i) => start_hotkey_edit(i),
+        Hit::HotkeyConfirm(i) => confirm_hotkey_edit(i),
+        Hit::HotkeyClear(i) => clear_hotkey(i),
         Hit::BoxIcon(i) => pick_icon(i),
         Hit::BoxDissolve(i) => dissolve_box(i),
         Hit::BoxDelete(i) => delete_box(i),
@@ -3486,7 +4095,8 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         return;
     }
 
-    if let Some(off) = state().lock().unwrap().drag_win {
+    let drag_off = state().lock().unwrap().drag_win;
+    if let Some(off) = drag_off {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -3562,18 +4172,20 @@ fn on_wheel(delta: i16) {
         }
         return;
     }
-    // 收纳盒页：滚整页（盒子 + 下面那块设置一起动）
-    if tab != Tab::Boxes {
-        return;
-    }
+    // 收纳盒页 / 快捷键页：滚整页
+    let row_h = match tab {
+        Tab::Boxes => DROW_H,
+        Tab::Hotkeys => HOTKEY_ROW_H,
+        _ => return,
+    };
     // 名字输入框是独立子窗口，不跟着内容走：滚之前先提交，免得它悬在半空
     commit_inline_edit();
-    let max_page = max_page(scale, count);
+    let max_page = max_page_for(tab, scale, count);
     if max_page <= 0 {
         return;
     }
     // 一格滚轮 ≈ 3 行，跟系统设置的节奏接近
-    let step = (DROW_H * scale * 3.0).round() as i32;
+    let step = (row_h * scale * 3.0).round() as i32;
     let next = if delta > 0 {
         (page - step).max(0)
     } else {
@@ -3585,13 +4197,25 @@ fn on_wheel(delta: i16) {
     }
 }
 
-/// 整页最多能滚多远（设备像素）；装得下就是 0
-fn max_page(scale: f32, count: usize) -> i32 {
+/// 某一页的内容总高（设备像素）
+fn page_content_h(tab: Tab, scale: f32, count: usize) -> i32 {
+    let r = |v: f32| (v * scale).round() as i32;
+    match tab {
+        Tab::Boxes => count as i32 * r(DROW_H) + r(DADD_BLOCK_H),
+        Tab::Hotkeys => r(HOTKEY_HEADER_H) + (count as i32 + 1) * r(HOTKEY_ROW_H) + r(10.0),
+        _ => 0,
+    }
+}
+
+/// 某一页最多能滚多远（设备像素）；装得下就是 0
+fn max_page_for(tab: Tab, scale: f32, count: usize) -> i32 {
     let (ctop, cbot) = content_band(scale);
-    let view = cbot - ctop;
-    let content_h = count as i32 * (DROW_H * scale).round() as i32
-        + (DADD_BLOCK_H * scale).round() as i32;
-    (content_h - view).max(0)
+    (page_content_h(tab, scale, count) - (cbot - ctop)).max(0)
+}
+
+/// 收纳盒页最多能滚多远（设备像素）；装得下就是 0
+fn max_page(scale: f32, count: usize) -> i32 {
+    max_page_for(Tab::Boxes, scale, count)
 }
 
 fn start_window_drag(hwnd: HWND) {
@@ -3762,15 +4386,15 @@ fn start_scroll_drag(hwnd: HWND, y: i32) {
         let s = state().lock().unwrap();
         (s.draft.boxes.len(), s.page, s.tab)
     };
-    if tab != Tab::Boxes {
+    if tab != Tab::Boxes && tab != Tab::Hotkeys {
         return;
     }
-    let lay = layout(scale, Tab::Boxes, count, page, crate::updater::has_update());
+    let lay = layout(scale, tab, count, page, crate::updater::has_update());
     let Some((track, thumb)) = lay.scrollbar else {
         return;
     };
     let th = thumb.bottom - thumb.top;
-    let max = max_page(scale, count);
+    let max = max_page_for(tab, scale, count);
     let view = track.bottom - track.top;
     let grab = if y >= thumb.top && y < thumb.bottom {
         y - thumb.top
@@ -3817,15 +4441,18 @@ fn drag_scroll_to(y: i32, scale: f32) {
         Some(g) => g,
         None => return,
     };
-    let (count, page) = {
+    let (tab, count, page) = {
         let s = state().lock().unwrap();
-        (s.draft.boxes.len(), s.page)
+        (s.tab, s.draft.boxes.len(), s.page)
     };
-    let max = max_page(scale, count);
+    if tab != Tab::Boxes && tab != Tab::Hotkeys {
+        return;
+    }
+    let max = max_page_for(tab, scale, count);
     if max <= 0 {
         return;
     }
-    let lay = layout(scale, Tab::Boxes, count, page, crate::updater::has_update());
+    let lay = layout(scale, tab, count, page, crate::updater::has_update());
     let Some((track, thumb)) = lay.scrollbar else { return };
     let area_h = track.bottom - track.top;
     let th = thumb.bottom - thumb.top;
@@ -4078,6 +4705,8 @@ fn cancel_edit() {
 
 /// 把 draft 写进配置：落盘、重建长条、刷新面板
 fn apply_changes() {
+    stop_capture_hook();
+    state().lock().unwrap().hotkey_edit = None;
     commit_inline_edit();
     let (mut next, orig, auto, auto_orig, switched_desktop) = {
         let s = state().lock().unwrap();
@@ -4162,9 +4791,334 @@ fn apply_changes() {
     // 「打印诊断信息」立即生效：打开就开始写日志，关掉就彻底停（不再落盘）。
     log::set_enabled(next.diagnostics);
     crate::bar::refresh();
+    // 快捷键跟着配置重新注册；被别的程序占用的组合键提示一下
+    let hk_warn = crate::hotkey::refresh();
+    if !hk_warn.is_empty() {
+        // 先复制句柄再弹窗：弹窗期间状态锁不能还攥在手里
+        let hwnd_now = state().lock().unwrap().hwnd;
+        if let Some(h) = hwnd_now {
+            warn(h, &hk_warn.join("\n"));
+        }
+    }
     crate::panel::apply_theme();
     crate::panel::reload();
     refresh_edit_brush();
+    repaint();
+}
+
+// —— 快捷键录制 ——
+
+/// 开始录制某一行的快捷键：把输入框变成「按下快捷键」，并挂上键盘钩子
+fn start_hotkey_edit(i: usize) {
+    let target = {
+        let s = state().lock().unwrap();
+        hotkey_target_at(&s.draft, i)
+    };
+    let Some(target) = target else { return };
+    stop_capture_hook();
+    // 点进来之前就已经按住的修饰键先记上：按住 Ctrl 再点输入框也能马上显示 / 识别
+    let (ctrl, alt, shift, win) = crate::hotkey::current_modifiers();
+    let mods =
+        (ctrl as u32) | ((alt as u32) << 1) | ((shift as u32) << 2) | ((win as u32) << 3);
+    // 先写状态，再挂钩子：钩子一装上就可能来按键
+    let hwnd = {
+        let mut s = state().lock().unwrap();
+        s.hotkey_edit = Some(HotkeyEdit {
+            target,
+            pending: None,
+            held: mods,
+            err: None,
+        });
+        s.hover = None;
+        s.hwnd
+    };
+    // 上面已经把 hwnd 复制出来了：这里不再持锁装钩子
+    if let Some(h) = hwnd {
+        CAPTURE_HWND.store(h.0 as isize, Ordering::Release);
+        CAPTURE_MODS.store(mods, Ordering::Release);
+        CAPTURE_ACTIVE.store(true, Ordering::Release);
+        unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hotkey_capture_hook), None, 0).ok();
+            if hook.is_none() {
+                CAPTURE_ACTIVE.store(false, Ordering::Release);
+                crate::log::info("快捷键录制钩子安装失败");
+            }
+            *CAPTURE_HOOK.lock().unwrap() = hook.map(|h| h.0 as usize);
+        }
+    }
+    repaint();
+}
+
+/// 摘掉录制钩子（幂等）：先清原子标记，再摘钩子
+fn stop_capture_hook() {
+    CAPTURE_ACTIVE.store(false, Ordering::Release);
+    CAPTURE_HWND.store(0, Ordering::Release);
+    CAPTURE_MODS.store(0, Ordering::Release);
+    if let Some(p) = CAPTURE_HOOK.lock().unwrap().take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(p as *mut core::ffi::c_void));
+        }
+    }
+}
+
+/// 取消录制（点别处 / 切页 / Esc / 失焦 / 应用关闭都会走；不改草稿）
+fn cancel_hotkey_edit() {
+    stop_capture_hook();
+    let had = state().lock().unwrap().hotkey_edit.take().is_some();
+    if had {
+        repaint();
+    }
+}
+
+/// 录制钩子：录制期间截获按键。
+///
+/// 只读原子量（绝不碰互斥锁）。修饰键自己记按下 / 抬起并立刻通知界面，
+/// 主键按下时拼出完整组合键投回界面。
+unsafe extern "system" fn hotkey_capture_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && CAPTURE_ACTIVE.load(Ordering::Acquire) {
+        let msg = wp.0 as u32;
+        let ks = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let vk = ks.vkCode;
+        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        let raw = CAPTURE_HWND.load(Ordering::Acquire);
+        // 修饰键：自己记按下 / 抬起状态（不依赖系统按键状态）
+        if let Some(bit) = crate::hotkey::modifier_bit(vk) {
+            if down {
+                CAPTURE_MODS.fetch_or(bit, Ordering::AcqRel);
+            } else if up {
+                CAPTURE_MODS.fetch_and(!bit, Ordering::AcqRel);
+            }
+            // 修饰键一有变化就通知界面：输入框里实时显示当前按下的按键
+            if raw != 0 {
+                let mods = CAPTURE_MODS.load(Ordering::Acquire) & 0xf;
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut core::ffi::c_void)),
+                    WM_HOTKEY_CAPTURE,
+                    WPARAM(3),
+                    LPARAM(mods as isize),
+                );
+            }
+            // 录制期间所有按键都吞掉，不漏给系统快捷键或别的窗口
+            return LRESULT(1);
+        }
+        if down && raw != 0 {
+            let mods = CAPTURE_MODS.load(Ordering::Acquire) & 0xf;
+            let flag = if vk == VK_ESCAPE.0 as u32 && mods == 0 {
+                0u32
+            } else {
+                2u32
+            };
+            let data = (mods << 16) | (vk & 0xffff);
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut core::ffi::c_void)),
+                WM_HOTKEY_CAPTURE,
+                WPARAM(flag as usize),
+                LPARAM(data as isize),
+            );
+        }
+        // 录制期间所有按键（含抬起）都吞掉，不漏给别的窗口
+        return LRESULT(1);
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// 把更新后的编辑状态写回（只在这一行仍在录制时生效）并重画
+fn write_hotkey_edit(edit: HotkeyEdit) {
+    let target = edit.target.clone();
+    {
+        let mut s = state().lock().unwrap();
+        if s.hotkey_edit
+            .as_ref()
+            .is_some_and(|e| e.target == target)
+        {
+            s.hotkey_edit = Some(edit);
+        }
+    }
+    repaint();
+}
+
+/// 录制结果：把组合键 / 正在按的修饰键放进输入框（还没点「确定」，先不校验冲突）
+fn finish_hotkey_capture(_hwnd: HWND, flag: u32, data: u32) {
+    if flag == 0 {
+        cancel_hotkey_edit();
+        return;
+    }
+    let Some(mut edit) = state().lock().unwrap().hotkey_edit.clone() else {
+        stop_capture_hook();
+        return;
+    };
+    if flag == 3 {
+        // 修饰键按下 / 抬起：只更新输入框里的实时显示
+        edit.held = data & 0xf;
+        write_hotkey_edit(edit);
+        return;
+    }
+    let mods = (data >> 16) & 0xf;
+    let vk = data & 0xffff;
+    let combo = crate::hotkey::Combo {
+        ctrl: mods & 1 != 0,
+        alt: mods & 2 != 0,
+        shift: mods & 4 != 0,
+        win: mods & 8 != 0,
+        vk,
+    };
+    // 不管有没有修饰键，都先把按下的按键显示出来（用户要看得到自己按了什么）
+    edit.held = mods;
+    edit.pending = Some(combo);
+    if !combo.has_modifier() {
+        edit.err = Some("需要 Ctrl / Alt / Shift / Win + 一个按键".into());
+    } else if combo.label().is_none() {
+        edit.err = Some("这个按键不能设为快捷键，请换一个".into());
+    } else {
+        edit.err = None;
+    }
+    // 期间可能已被取消 / 切页：只在这一行还在编辑时写回
+    write_hotkey_edit(edit);
+}
+
+/// 点「确定」：校验修饰键 / 内部冲突 / 系统占用，通过后写入草稿
+fn confirm_hotkey_edit(i: usize) {
+    let Some(mut edit) = state().lock().unwrap().hotkey_edit.clone() else {
+        return;
+    };
+    let row_target = {
+        let s = state().lock().unwrap();
+        hotkey_target_at(&s.draft, i)
+    };
+    let Some(row_target) = row_target else {
+        return;
+    };
+    if row_target != edit.target {
+        return;
+    }
+    let Some(combo) = edit.pending else {
+        edit.err = Some("请先按下要设置的快捷键".into());
+        {
+            let mut s = state().lock().unwrap();
+            if s.hotkey_edit.as_ref().is_some_and(|e| e.target == edit.target) {
+                s.hotkey_edit = Some(edit);
+            }
+        }
+        repaint();
+        return;
+    };
+    let Some(label) = combo.label() else {
+        edit.err = Some("这个按键不能设为快捷键，请换一个".into());
+        {
+            let mut s = state().lock().unwrap();
+            if s.hotkey_edit.as_ref().is_some_and(|e| e.target == edit.target) {
+                s.hotkey_edit = Some(edit);
+            }
+        }
+        repaint();
+        return;
+    };
+    // 内部冲突：别的收纳盒 / 模式切换已经用了同一个组合键
+    let conflict = {
+        let s = state().lock().unwrap();
+        hotkey_targets(&s.draft)
+            .into_iter()
+            .filter(|(id, _, _)| id != &edit.target)
+            .find_map(|(_, who, hk)| {
+                let c = crate::hotkey::Combo::parse(hk.as_deref()?)?;
+                (c == combo).then_some(who)
+            })
+    };
+    if let Some(who) = conflict {
+        edit.err = Some(format!("快捷键 {label} 已被{who}使用，请换一个"));
+        {
+            let mut s = state().lock().unwrap();
+            if s.hotkey_edit.as_ref().is_some_and(|e| e.target == edit.target) {
+                s.hotkey_edit = Some(edit);
+            }
+        }
+        repaint();
+        return;
+    }
+    // 外部冲突：系统或其他程序占着（临时试注册一次，失败立刻恢复原注册）
+    if let Err(e) = crate::hotkey::probe(&combo) {
+        crate::log::info(&format!("快捷键 {label} 试注册失败：{e}"));
+        edit.err = Some(format!("快捷键 {label} 已被系统或其他程序占用，请换一个"));
+        {
+            let mut s = state().lock().unwrap();
+            if s.hotkey_edit.as_ref().is_some_and(|e| e.target == edit.target) {
+                s.hotkey_edit = Some(edit);
+            }
+        }
+        repaint();
+        return;
+    }
+    stop_capture_hook();
+    let what = {
+        let mut s = state().lock().unwrap();
+        let what = hotkey_targets(&s.draft)
+            .into_iter()
+            .find(|(id, _, _)| id == &edit.target)
+            .map(|(_, who, _)| who)
+            .unwrap_or_default();
+        let target = edit.target.clone();
+        set_hotkey_of(&mut s.draft, &target, label.clone());
+        s.hotkey_edit = None;
+        what
+    };
+    crate::log::info(&format!(
+        "快捷键 {label} 已分配给{what}（点应用 / 确定后生效）"
+    ));
+    repaint();
+}
+
+/// 第三列「清除」：只清空这一项的快捷键绑定（收纳盒本身不动），先写草稿
+fn clear_hotkey(i: usize) {
+    let info = {
+        let s = state().lock().unwrap();
+        match hotkey_target_at(&s.draft, i) {
+            Some(target) => {
+                let what = hotkey_targets(&s.draft)
+                    .into_iter()
+                    .find(|(id, _, _)| id == &target)
+                    .map(|(_, who, _)| who)
+                    .unwrap_or_default();
+                Some((
+                    target.clone(),
+                    what,
+                    hotkey_of_target(&s.draft, &target).unwrap_or_default(),
+                ))
+            }
+            None => None,
+        }
+    };
+    let Some((target, what, old)) = info else { return };
+    if old.trim().is_empty() {
+        return;
+    }
+    let editing_same = {
+        let s = state().lock().unwrap();
+        s.hotkey_edit.as_ref().is_some_and(|e| e.target == target)
+    };
+    if editing_same {
+        cancel_hotkey_edit();
+    }
+    {
+        let mut s = state().lock().unwrap();
+        set_hotkey_of(&mut s.draft, &target, String::new());
+    }
+    crate::log::info(&format!(
+        "已清除{what}的快捷键 {old}（点应用 / 确定后生效）"
+    ));
+    repaint();
+}
+
+/// 外部（菜单 / 模式切换快捷键）改了主界面模式：设置页开着时同步草稿，
+/// 免得随后点「应用」又把模式改回去。设置页没开着就是空操作。
+pub fn sync_bar_mode(bar: &config::BarConfig) {
+    {
+        let mut s = state().lock().unwrap();
+        if s.hwnd.is_some() {
+            s.draft.bar = bar.clone();
+            s.orig.bar = bar.clone();
+        }
+    }
     repaint();
 }
 
@@ -4188,12 +5142,17 @@ mod tests {
         hit_rect(lay, h).expect("命中区应该存在")
     }
 
-    /// 五个导航项都在侧栏里，顺序固定：收纳盒管理 → 主界面模式 → 外观 → 功能设置 → 关于
+    /// 六个导航项都在侧栏里，顺序固定：收纳盒管理 → 主界面模式 → 外观 → 功能设置 → 快捷键 → 关于
     #[test]
     fn 导航项顺序与数量() {
-        assert_eq!(TABS.len(), 5);
+        assert_eq!(TABS.len(), 6);
         assert_eq!(TABS[0].label(), "收纳盒管理");
         assert_eq!(TABS[1].label(), "主界面模式");
+        assert_eq!(TABS[2].label(), "外观");
+        // 「快捷键」挪到「外观」下面、「功能设置」上面
+        assert_eq!(TABS[3].label(), "快捷键");
+        assert_eq!(TABS[4].label(), "功能设置");
+        assert_eq!(TABS[5].label(), "关于");
         let lay = layout(1.0, Tab::Boxes, 1, 0, false);
         let mut last_bottom = 0;
         for t in TABS {
@@ -4539,7 +5498,7 @@ mod tests {
     #[test]
     fn 侧栏命中区不随页面平移() {
         let a = layout(1.0, Tab::Boxes, 3, 0, false);
-        for tab in [Tab::Look, Tab::Features, Tab::About] {
+        for tab in [Tab::Look, Tab::Features, Tab::Hotkeys, Tab::About] {
             let b = layout(1.0, tab, 3, 0, false);
             for t in TABS {
                 assert_eq!(
@@ -4549,6 +5508,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 快捷键页：每个盒子一行 + 末尾「模式切换」一行，三列（功能 / 按键绑定 / 清除）
+    /// 横向排开、互不重叠，行高与表头一致，内容在内容区里
+    #[test]
+    fn 快捷键页三列布局正确() {
+        let lay = layout(1.0, Tab::Hotkeys, 3, 0, false);
+        // 3 个盒子 + 1 行「模式切换」
+        assert_eq!(lay.rows.len(), 4);
+        let (ctop, cbot) = content_band(1.0);
+        assert_eq!(lay.rows[0].top, ctop + HOTKEY_HEADER_H as i32);
+        assert_eq!(lay.rows[1].top - lay.rows[0].top, HOTKEY_ROW_H as i32);
+        for i in 0..4 {
+            let b = hit(&lay, Hit::HotkeyBind(i));
+            let c = hit(&lay, Hit::HotkeyConfirm(i));
+            let d = hit(&lay, Hit::HotkeyClear(i));
+            assert!(b.left >= 182 && d.right <= 658, "越出内容列");
+            assert!(b.right <= c.left && c.right <= d.left, "三列互相压住");
+            assert_eq!(b.top, lay.rows[i].top + 7);
+            assert!(b.bottom <= lay.rows[i].bottom);
+            assert!(d.bottom <= lay.rows[i].bottom);
+            // 「按键绑定」列往右挪过：不再贴着功能列左边（原 360）
+            assert!(b.left > 380, "按键绑定列应该往右挪，实际 {}", b.left);
+        }
+        assert!(lay.rows[3].bottom <= cbot);
+        // 3 个盒子 + 模式切换装得下，不出现滚动条；多到装不下才出现
+        assert!(lay.scrollbar.is_none());
+        assert!(layout(1.0, Tab::Hotkeys, 30, 0, false).scrollbar.is_some());
+        let max = max_page_for(Tab::Hotkeys, 1.0, 30);
+        assert!(max > 0);
+        // 高 DPI 下三列仍不重叠、不越出右边界；录制时的提示也能排进右沿
+        for sc in [1.25, 1.5, 2.0] {
+            let l = layout(sc, Tab::Hotkeys, 3, 0, false);
+            for i in 0..4 {
+                let b = hit(&l, Hit::HotkeyBind(i));
+                let c = hit(&l, Hit::HotkeyConfirm(i));
+                let d = hit(&l, Hit::HotkeyClear(i));
+                assert!(b.right <= c.left && c.right <= d.left, "{sc} 倍屏三列压住");
+                assert!(d.right <= (658.0 * sc).round() as i32, "{sc} 倍屏越出右边界");
+                // 输入框 + 确定 之后还要给「ESC取消」留至少 40 逻辑像素
+                let hint_l = c.right + (8.0 * sc).round() as i32;
+                assert!(
+                    (658.0 * sc) as i32 - hint_l >= (40.0 * sc) as i32,
+                    "{sc} 倍屏 ESC取消 被挤出右沿"
+                );
+            }
+        }
+    }
+
+    /// 快捷键页的目标列表：收纳盒按顺序 + 最后一行模式切换；未设置时模式切换留空
+    #[test]
+    fn 快捷键页末行是模式切换() {
+        let cfg = config::Config::default();
+        let t = hotkey_targets(&cfg);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, MODE_HOTKEY_TARGET);
+        assert!(t[0].2.is_none(), "模式切换默认留空，不自动分配");
+        assert_eq!(hotkey_target_at(&cfg, 0).as_deref(), Some(MODE_HOTKEY_TARGET));
+        assert_eq!(hotkey_target_at(&cfg, 1), None);
+
+        // 有盒子时：盒子在前，模式切换在末尾
+        let mut cfg = config::Config::default();
+        config::add_box(&mut cfg, "甲");
+        let id = cfg.boxes[0].id.clone();
+        let t = hotkey_targets(&cfg);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].0, id);
+        assert_eq!(t[1].0, MODE_HOTKEY_TARGET);
+
+        // 写 / 读目标快捷键：盒子与模式切换互不干扰
+        set_hotkey_of(&mut cfg, &id, "Ctrl+1".into());
+        set_hotkey_of(&mut cfg, MODE_HOTKEY_TARGET, "Ctrl+Alt+M".into());
+        assert_eq!(hotkey_of_target(&cfg, &id).as_deref(), Some("Ctrl+1"));
+        assert_eq!(
+            hotkey_of_target(&cfg, MODE_HOTKEY_TARGET).as_deref(),
+            Some("Ctrl+Alt+M")
+        );
+        // 清空后是 Some("")（不再自动分配），不是 None
+        set_hotkey_of(&mut cfg, MODE_HOTKEY_TARGET, String::new());
+        assert_eq!(hotkey_of_target(&cfg, MODE_HOTKEY_TARGET).as_deref(), Some(""));
+    }
+
+    /// 收纳盒管理页不再有快捷键胶囊（已挪到独立页）
+    #[test]
+    fn 收纳盒管理页不再放快捷键() {
+        let lay = layout(1.0, Tab::Boxes, 3, 0, false);
+        assert!(hit_rect(&lay, Hit::HotkeyBind(0)).is_none());
+        assert!(hit_rect(&lay, Hit::HotkeyConfirm(0)).is_none());
+        assert!(hit_rect(&lay, Hit::HotkeyClear(0)).is_none());
     }
 }
 

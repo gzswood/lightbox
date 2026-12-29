@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassW,
     SetTimer, TranslateMessage, TrackPopupMenuEx, MF_CHECKED, MF_SEPARATOR,
     MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use crate::config::Config;
@@ -73,6 +73,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if id != 0 {
                 on_menu(id);
             }
+            LRESULT(0)
+        }
+        // 全局快捷键（RegisterHotKey 把 WM_HOTKEY 投到本窗口）：按 id 找回盒子开面板
+        WM_HOTKEY => {
+            crate::hotkey::on_hotkey(wparam.0 as i32);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -334,6 +339,9 @@ pub fn run() {
         }
     };
     *app().hwnd.lock().unwrap() = Some(hwnd);
+
+    // 全局快捷键：窗口建好、句柄就位后按配置注册（失败只写日志/设置页提示，不影响启动）
+    let _ = crate::hotkey::refresh();
 
     match Tray::install(hwnd, "LightBox") {
         Ok(t) => *app().tray.lock().unwrap() = Some(t),

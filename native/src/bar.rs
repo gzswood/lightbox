@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
-    GetCursorPos, GetDesktopWindow,
+    GetCursorPos, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW,
@@ -357,6 +357,13 @@ struct BarState {
     /// 只在结论翻转时记一条日志 —— 每 5 秒刷一条会把日志淹掉，
     /// 可结论错了又必须留证据（上一版判定错误却一声不响，问题一直查不出来）。
     probe_key: String,
+    /// 是不是因为「全屏窗口盖住了长条所在的屏幕」而故意隐藏（让位）。
+    ///
+    /// Win11 的任务栏模式是置顶贴条，网页视频全屏时视频窗口是普通层，
+    /// 长条会一直压在视频上面挡住画面。未勾置顶时，全屏期间把长条藏起来，
+    /// 退出全屏再恢复；这个标志还负责拦住看门狗「不可见就救活」的逻辑，
+    /// 否则每 200ms 藏一次、救一次，反而变成闪烁。
+    fs_hidden: bool,
 }
 
 static BAR: OnceLock<Mutex<BarState>> = OnceLock::new();
@@ -404,6 +411,7 @@ fn state() -> &'static Mutex<BarState> {
             drop_target: None,
             probe: Vec::new(),
             probe_key: String::new(),
+            fs_hidden: false,
         })
     })
 }
@@ -523,9 +531,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_APP_REASSERT => {
-            reassert(hwnd);
-            // 被系统藏过一次的窗口，分层内容可能已经跟丢了 —— 顺手重推一遍
-            repaint(hwnd);
+            // 全屏让位期间（有意隐藏）不要把它又「断言」出来
+            if !state().lock().unwrap().fs_hidden {
+                reassert(hwnd);
+                // 被系统藏过一次的窗口，分层内容可能已经跟丢了 —— 顺手重推一遍
+                repaint(hwnd);
+            }
             LRESULT(0)
         }
         crate::appbar::CALLBACK => {
@@ -744,6 +755,10 @@ fn raise_topmost_front(hwnd: HWND) {
 /// 还不行（Win11 的「显示桌面」会跟这里抢）才退回 `SW_RESTORE`：宁可短暂
 /// 抢一下前台，也不能让长条一直看不见。
 fn restore_without_activate(hwnd: HWND) {
+    // 全屏让位期间长条是有意隐藏的：任何「救活」路径都别把它放出来
+    if state().lock().unwrap().fs_hidden {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if IsIconic(hwnd).as_bool() {
@@ -792,8 +807,14 @@ fn lower_to_normal(hwnd: HWND) {
 ///
 /// 用在「系统刚把长条藏起来」的反弹路径上（见 `WM_SHOWWINDOW`）。
 fn reassert(hwnd: HWND) {
-    if !app().running.load(Ordering::Relaxed) || !state().lock().unwrap().keep {
+    if !app().running.load(Ordering::Relaxed) {
         return;
+    }
+    {
+        let s = state().lock().unwrap();
+        if !s.keep || s.fs_hidden {
+            return;
+        }
     }
     log::info("重新断言长条的显示与层级");
     restore_without_activate(hwnd);
@@ -1291,6 +1312,115 @@ fn clear_covered() {
     s.cover_ticks = 0;
 }
 
+/// 窗口矩形是否盖满了整块显示器 —— 全屏应用 / 网页视频全屏的判据。
+///
+/// 普通「最大化」只占工作区（扣掉任务栏那一条），全屏窗口则连任务栏区域一起盖住，
+/// 所以看的是窗口矩形是否覆盖显示器整块 rect（不是 work 区域）。`tol` 给几像素
+/// 容差：无边框全屏窗口有时和屏幕边差 1px。
+fn rect_covers_monitor(win: &RECT, mon: &RECT, tol: i32) -> bool {
+    win.left <= mon.left + tol
+        && win.top <= mon.top + tol
+        && win.right >= mon.right - tol
+        && win.bottom >= mon.bottom - tol
+}
+
+/// 前台窗口是不是全屏应用，并且正好盖住了长条所在的那块显示器。
+///
+/// 多屏时只认长条所在的屏：副屏全屏看视频，主屏任务栏上的长条不受影响。
+/// 排除自己进程的窗口（设置页等）、任务栏、桌面（Win+D 抬起的桌面层）和锁屏。
+fn fullscreen_covers_bar() -> bool {
+    let (origin, w, h) = {
+        let s = state().lock().unwrap();
+        (s.origin, s.win_w, s.win_h)
+    };
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let cx = origin.x + w / 2;
+    let cy = origin.y + h / 2;
+    let Some(mon) = geom::monitors().into_iter().find(|m| {
+        cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom
+    }) else {
+        return false;
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        let root = if root.0.is_null() { fg } else { root };
+        if is_own_process(root)
+            || is_taskbar_window(root)
+            || is_desktop_window(root)
+            || is_lock_screen_cover(root)
+        {
+            return false;
+        }
+        if !IsWindowVisible(root).as_bool() || IsIconic(root).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(root, &mut r).is_err() {
+            return false;
+        }
+        rect_covers_monitor(&r, &mon.rect, 2)
+    }
+}
+
+/// 全屏让位状态机：未勾置顶 + 任务栏模式 + 前台全屏盖住长条所在屏 → 隐藏长条，
+/// 退出全屏后恢复。返回 true 表示「现在处于全屏让位中」，调用方别再动长条。
+///
+/// 为什么要藏而不是降层级：Win11 任务栏模式的贴条是 topmost（还得比任务栏本身更前），
+/// 降成普通层后仍会被 watchdog 的层级维护（need_topmost）再抬回来；藏起来最干净，
+/// 退出全屏再原样恢复。Win10 的嵌入式长条也走同一条：大多数全屏窗口会让任务栏
+/// 自动隐藏（子窗口跟着不见），真遇到不让位的情况这里同样能兜住。
+fn fullscreen_yield(hwnd: HWND) -> bool {
+    let user_topmost = app().cfg.lock().unwrap().bar.topmost;
+    let (in_bar, keep, laid_out) = {
+        let s = state().lock().unwrap();
+        (s.in_bar, s.keep, s.win_w > 0)
+    };
+    let fs = in_bar && !user_topmost && fullscreen_covers_bar();
+    let was = state().lock().unwrap().fs_hidden;
+    if fs {
+        if !was {
+            {
+                let mut s = state().lock().unwrap();
+                s.fs_hidden = true;
+                s.hover_since = 0;
+                s.hover = None;
+                s.was_lost = false;
+                s.was_covered = false;
+                s.cover_ticks = 0;
+            }
+            crate::panel::close();
+            if keep && laid_out {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            log::info("检测到全屏窗口盖住长条：暂时隐藏让位，退出全屏后恢复");
+        }
+        return true;
+    }
+    if was {
+        {
+            let mut s = state().lock().unwrap();
+            s.fs_hidden = false;
+            // 全屏期间任务栏可能被系统收走 / 自动隐藏过，退出后强制重排一次
+            s.layout_sig.clear();
+            s.raised_for_desktop = false;
+        }
+        log::info("全屏结束：恢复显示长条");
+        let keep = state().lock().unwrap().keep;
+        if keep && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            reassert(hwnd);
+        }
+    }
+    false
+}
+
 /// 「留守」看门狗（每 200ms 一次）。
 ///
 /// 「显示桌面 / Win+D」在不同系统上干的事不一样：
@@ -1320,6 +1450,11 @@ fn watchdog(hwnd: HWND) {
     // （以前任务栏条一时取不到 → 被当成 Dock 模式 → 每 200ms 升降一次置顶）。
     // 过渡期交给每秒一次的「自愈」，它结束时会把层级和显隐一起定下来。
     if settling {
+        return;
+    }
+    // 全屏让位（未勾置顶时）：全屏视频/游戏盖住了长条所在屏幕就藏起来，
+    // 退出全屏再恢复。必须放在「不可见就救活」之前，否则藏起来立刻又被救回来。
+    if fullscreen_yield(hwnd) {
         return;
     }
     // 用户点了「隐藏主界面」、或者还没排过版（窗口还是 10×10 的初始大小）时别动它
@@ -1818,11 +1953,10 @@ fn seg_width(label: &str, icon: i32, text_px: i32) -> i32 {
 /// 所以 `字号 = 图标 × 0.30 / 0.66`。只有图标被 `ICON_MAX` 封顶时才不同 ——
 /// 那种情况按厚度算会得到「大字号小图标」，本来就不协调。
 ///
-/// `dock_px` 是 Dock 竖排的图标边长（像素，见设置里的滑块）。
+/// `dock_px` 是 Dock 模式的图标边长（像素，见设置里的滑块；竖排、横排都按它）。
 fn icon_and_text(
     thick: Option<i32>,
     scale: f32,
-    vertical: bool,
     dock: bool,
     dock_px: u32,
 ) -> (i32, i32) {
@@ -1832,9 +1966,9 @@ fn icon_and_text(
             .max(14),
         None => (((ICON_MAX as f32) * scale).round() as i32).max(16),
     };
-    // Dock 模式竖排（贴屏幕左/右、没有任务栏可嵌）按用户设的**像素**定大小：
-    // 一列 26px 排下来太单薄。字号**不**跟着变，用户要的是图标更大。
-    let icon = if dock && vertical {
+    // Dock 模式（贴屏幕左/右竖排、贴屏幕底部横排）都按用户设的**像素**定大小：
+    // 默认 26px 太单薄，滑块拖了必须生效。字号**不**跟着变，用户要的是图标更大。
+    let icon = if dock {
         (dock_px as i32).max(8)
     } else {
         base
@@ -1996,7 +2130,6 @@ fn layout_and_paint() {
     let (icon, text_px) = icon_and_text(
         thick,
         scale,
-        vertical,
         dock.is_some(),
         cfg.bar.dock_icon_px(),
     );
@@ -2743,11 +2876,11 @@ fn hover_trigger_check() {
     if !crate::panel::hover_mode() {
         return;
     }
-    // 菜单 / 系统弹窗 / 改名窗 / 设置页开着，或者面板里正在拖动图标：先不切
+    // 菜单 / 系统弹窗 / 改名窗开着，或者面板里正在拖动图标：先不切
+    // （设置页不拦：设置页与任务栏长条互不遮挡，开着时照样能悬停切盒）
     if crate::menu::is_open()
         || crate::dialog::is_open()
         || crate::rename::is_open()
-        || crate::settings::is_open()
         || crate::panel::drag_active()
     {
         return;
@@ -2922,6 +3055,56 @@ fn on_mouse_up(x: i32, y: i32) {
 }
 
 /// 打开某个分段的弹出面板（只有鼠标点击这一种入口）
+/// 全局快捷键触发：按盒子 id 打开它的面板（同盒开着时再按一次 = 收起）。
+///
+/// 主界面被「隐藏主界面」藏起来或全屏让位时不响应；盒子滚出长条可视区时
+/// 先把它滚进来（与滚轮滚动一样写回配置），再按分段位置弹出。
+pub fn open_box_by_id(id: &str) -> bool {
+    let (idx, keep, fs_hidden, laid) = {
+        let s = state().lock().unwrap();
+        (
+            s.segs.iter().position(|g| g.id == id),
+            s.keep,
+            s.fs_hidden,
+            s.win_w > 0 && s.win_h > 0,
+        )
+    };
+    let Some(idx) = idx else { return false };
+    if !keep || fs_hidden || !laid {
+        return false;
+    }
+    if crate::panel::is_open_for(id) {
+        crate::panel::close();
+        return true;
+    }
+    let (sc, target) = {
+        let s = state().lock().unwrap();
+        let vis = s.visible.max(1);
+        let target = if idx < s.scroll {
+            idx
+        } else if idx >= s.scroll + vis {
+            (idx + 1).saturating_sub(vis)
+        } else {
+            s.scroll
+        };
+        (s.scroll, target)
+    };
+    if target != sc {
+        {
+            let mut s = state().lock().unwrap();
+            s.scroll = target;
+        }
+        {
+            let mut g = app().cfg.lock().unwrap();
+            g.bar.scroll = target as i32;
+            crate::config::save(&g);
+        }
+        layout_and_paint();
+    }
+    open_panel_from(idx);
+    true
+}
+
 pub fn open_panel(idx: usize) {
     open_panel_from(idx)
 }
@@ -3009,6 +3192,11 @@ pub fn show() {
         // 这次抬升是用户点名要的，不算「显示桌面」留下的置顶；
         // 若桌面此刻还盖着，等下面的看门狗重新判定并抬到置顶层
         s.raised_for_desktop = false;
+    }
+    // 全屏让位中（全屏窗口还盖着屏幕）：先只记下「要显示」，等退出全屏由看门狗恢复。
+    // 这里硬显示会在下一拍被看门狗重新藏起来，反而闪一下。
+    if state().lock().unwrap().fs_hidden {
+        return;
     }
     // 用户点名要显示：句柄要是已经被系统销毁了（任务栏重建 / 切屏），
     // 必须先重建一个真窗口。上一版只按 state 里存的旧句柄做一堆 SetWindowPos，
@@ -3142,6 +3330,22 @@ pub fn request_relayout() {
 
 /// 每秒滴答：显示器布局或任务栏变了就重新排一次
 pub fn on_tick() {
+    // 全屏让位中：长条有意隐藏，屏幕上的布局 / 自愈 / 重建一律暂停 ——
+    // 全屏时任务栏会被系统收走或自动隐藏，照常布局会把长条当成「取不到任务栏条」
+    // 挪去桌面甚至取消嵌入。退出全屏由看门狗恢复并强制重排（layout_sig 已清空）。
+    let fs_now = {
+        let s = state().lock().unwrap();
+        (s.hwnd, s.fs_hidden)
+    };
+    match fs_now {
+        (Some(h), _) => {
+            if fullscreen_yield(h) {
+                return;
+            }
+        }
+        (None, true) => return,
+        (None, false) => {}
+    }
     // 长条窗口被系统销毁了就重建 —— 资源管理器重启会把它一起带走，
     // 这也兜住了「句柄数值被复用、看门狗看不出来」的情况。
     if !window_alive() {
@@ -3437,8 +3641,8 @@ mod tests {
     #[test]
     fn 竖排字号和横排一致() {
         for (h, w) in [(40, 62), (40, 44), (48, 70), (60, 82)] {
-            let (hi, ht) = icon_and_text(Some(h), 1.0, false, false, 200);
-            let (vi, vt) = icon_and_text(Some(w), 1.0, true, false, 200);
+            let (hi, ht) = icon_and_text(Some(h), 1.0, false, 200);
+            let (vi, vt) = icon_and_text(Some(w), 1.0, false, 200);
             assert_eq!(hi, vi, "任务栏高 {h} / 宽 {w}：图标 {hi} vs {vi}");
             assert_eq!(ht, vt, "任务栏高 {h} / 宽 {w}：字号 {ht}px vs {vt}px");
         }
@@ -3468,22 +3672,47 @@ mod tests {
         }
     }
 
-    /// Dock 模式贴左/右时图标按滑块给的**像素**走，字号保持不变（用户只要求放大图标）
+    /// Dock 模式四边都按滑块给的**像素**走图标大小，字号保持不变（用户只要求放大图标）
     #[test]
-    fn dock竖排图标按像素定大小字号不变() {
-        let (icon0, text0) = icon_and_text(None, 1.0, true, false, 200);
+    fn dock图标按像素定大小四边一致() {
+        let (icon0, text0) = icon_and_text(None, 1.0, false, 200);
         assert_eq!(icon0, 26);
         assert_eq!(text0, 12);
-        // 滑块给多少像素就是多少，不再按基准倍数算
+        // Dock 模式贴左/右（竖排）和贴屏幕底部（横排）都按滑块给的像素走，
+        // 不再按基准倍数算
         for px in [crate::config::DOCK_ICON_MIN, 24, 40, crate::config::DOCK_ICON_MAX] {
-            let (i, t) = icon_and_text(None, 1.0, true, true, px);
-            assert_eq!(i, px as i32);
+            let (i, t) = icon_and_text(None, 1.0, true, px);
+            assert_eq!(i, px as i32, "px={px}");
             assert_eq!(t, text0, "字号不跟着图标变");
         }
         // 高 DPI 屏上也还是这个像素数：用户是按像素调的，不该再乘一次屏缩放
-        assert_eq!(icon_and_text(None, 1.5, true, true, 40).0, 40);
-        // 横排、任务栏模式都不受影响
-        assert_eq!(icon_and_text(None, 1.0, false, false, 40).0, icon0);
-        assert_eq!(icon_and_text(Some(40), 1.0, false, false, 40).0, 26);
+        assert_eq!(icon_and_text(None, 1.5, true, 40).0, 40);
+        // 任务栏模式（横排、竖排、有无任务栏厚度）不受影响
+        assert_eq!(icon_and_text(None, 1.0, false, 40).0, icon0);
+        assert_eq!(icon_and_text(Some(40), 1.0, false, 40).0, 26);
+        assert_eq!(icon_and_text(Some(40), 1.0, false, 40).0, 26);
+    }
+
+    /// 只有盖满整块显示器的窗口才算全屏；最大化窗口只盖工作区，不算
+    #[test]
+    fn 全屏窗口盖满整块屏才算全屏() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // 整块覆盖 = 全屏（网页视频全屏/游戏）
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(rect_covers_monitor(&full, &mon, 2));
+        // 无边框全屏差 1px 也算
+        let off1 = RECT { left: -1, top: -1, right: 1921, bottom: 1081 };
+        assert!(rect_covers_monitor(&off1, &mon, 2));
+        // 普通最大化只占工作区（底部任务栏 48px），不算全屏
+        let maxi = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert!(!rect_covers_monitor(&maxi, &mon, 2));
+        // 任务栏在顶部时，最大化窗口上沿从 48 开始 → 不算全屏
+        let maxi_top = RECT { left: 0, top: 48, right: 1920, bottom: 1080 };
+        assert!(!rect_covers_monitor(&maxi_top, &mon, 2));
+        // 副屏位置非零：只认自己那块屏
+        let mon2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let full2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(rect_covers_monitor(&full2, &mon2, 2));
+        assert!(!rect_covers_monitor(&full, &mon2, 2));
     }
 }

@@ -409,15 +409,85 @@ impl Canvas {
             }
         }
     }
+
+    /// 和 `blit_text_on` 一样写不透明的 ClearType 像素，但用于**透明内容层**：
+    /// 内容层所有像素初始 alpha=0，不能因为「底下是透明的」就跳过文字，
+    /// 否则静态内容层里的字会一个字都画不出来。
+    pub fn blit_text_on_layer(&mut self, x: i32, y: i32, t: &TextOn) {
+        const NEAR: i32 = 6;
+        let (bb, bg, br) = (t.bg.2, t.bg.1, t.bg.0);
+        for sy in 0..t.h {
+            let dy = y + sy;
+            if dy < 0 || dy >= self.h {
+                continue;
+            }
+            for sx in 0..t.w {
+                let dx = x + sx;
+                if dx < 0 || dx >= self.w {
+                    continue;
+                }
+                let s = ((sy * t.w + sx) * 4) as usize;
+                let (b, g, r) = (t.bgra[s], t.bgra[s + 1], t.bgra[s + 2]);
+                let near = |a: u8, c: u8| (a as i32 - c as i32).abs() <= NEAR;
+                if near(b, bb) && near(g, bg) && near(r, br) {
+                    continue;
+                }
+                let o = ((dy * self.w + dx) * 4) as usize;
+                self.px[o] = b;
+                self.px[o + 1] = g;
+                self.px[o + 2] = r;
+                self.px[o + 3] = 255;
+            }
+        }
+    }
+
+    /// 把一张同尺寸的预乘内容层（alpha 可以是 0）按 source-over 叠到当前画布。
+    ///
+    /// 面板悬停换格时只需：拷缓存底板 → 画两块高亮 → 叠一次内容层，
+    /// 不必每帧重画整块背景、重缩毛玻璃底图、逐个重画标题和图标名。
+    /// 底板透明处（圆角外）不写，避免把内容画到圆角外面。
+    pub fn blend_layer(&mut self, layer: &Canvas) {
+        if layer.w != self.w || layer.h != self.h {
+            return;
+        }
+        let n = self.px.len().min(layer.px.len());
+        let mut i = 0;
+        while i + 3 < n {
+            let a = layer.px[i + 3] as u32;
+            if a != 0 {
+                let da = self.px[i + 3] as u32;
+                if da != 0 {
+                    let inv = 255 - a;
+                    let r = layer.px[i] as u32 + (self.px[i] as u32 * inv) / 255;
+                    let g = layer.px[i + 1] as u32 + (self.px[i + 1] as u32 * inv) / 255;
+                    let b = layer.px[i + 2] as u32 + (self.px[i + 2] as u32 * inv) / 255;
+                    let out_a = a + (da * inv) / 255;
+                    self.px[i] = r.min(255) as u8;
+                    self.px[i + 1] = g.min(255) as u8;
+                    self.px[i + 2] = b.min(255) as u8;
+                    self.px[i + 3] = out_a.min(255) as u8;
+                }
+            }
+            i += 4;
+        }
+    }
 }
 
 /// 有向距离场：点到圆角矩形边界的距离（内部为负）
+///
+/// 直边上只有一维退化，不需要开方 —— 面板每帧都要填整块圆角底板，
+/// 逐像素 `sqrt` 是之前悬停重绘偏慢的一块大头，这里把非圆角区走直线分支。
 pub fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hw - r);
     let qy = (py - cy).abs() - (hh - r);
     let ax = qx.max(0.0);
     let ay = qy.max(0.0);
-    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
+    let corner = if ax > 0.0 && ay > 0.0 {
+        (ax * ax + ay * ay).sqrt()
+    } else {
+        ax.max(ay)
+    };
+    corner + qx.max(qy).min(0.0) - r
 }
 
 fn create_font_w(px: i32, weight: i32, family: &str, quality: FONT_QUALITY) -> HFONT {
@@ -477,6 +547,14 @@ pub struct FontCfg {
     pub scale: f32,
 }
 
+/// 字体配置代数：每换一次字体自增，面板据此判断静态内容层要不要重建
+static FONT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 当前字体代数
+pub fn font_generation() -> u64 {
+    FONT_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static FONT_CFG: OnceLock<RwLock<FontCfg>> = OnceLock::new();
 
 fn font_cfg() -> &'static RwLock<FontCfg> {
@@ -499,6 +577,7 @@ pub fn set_font(family: &str, size_px: f32) {
     let scale = (size_px.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX) / FONT_SIZE_BASE).max(0.5);
     *font_cfg().write().unwrap() = FontCfg { family, scale };
     clear_text_cache();
+    FONT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 丢掉所有已渲染的文字位图（换字体 / 换字号时用）
@@ -976,80 +1055,122 @@ pub fn bar_text(text: &str, px: i32) -> Option<Text> {
     Some(out)
 }
 
+/// 复用的分层窗口位图缓冲。
+///
+/// 面板每换一次悬停格就要推一帧；以前每帧都 `CreateDIBSection` + 销毁，
+/// 内核分配一兆多的位图再拷给 DWM，开销不小。同尺寸时直接复用同一块内存。
+struct LayerBuf {
+    w: i32,
+    h: i32,
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+}
+
+thread_local! {
+    static LAYER_BUF: std::cell::RefCell<Option<LayerBuf>> =
+        std::cell::RefCell::new(None);
+}
+
 /// 把画布推到分层窗口上（预乘 BGRA + ULW_ALPHA）
 pub fn push_layered(hwnd: HWND, canvas: &Canvas) {
-    unsafe {
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: canvas.w,
-                biHeight: -canvas.h, // 顶向下
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: 0, // BI_RGB
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [Default::default()],
-        };
-        let hbmp = match CreateDIBSection(
-            Some(hdc_mem),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                log::info(&format!("创建 DIB 失败：{e}"));
+    LAYER_BUF.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        unsafe {
+            let hdc_screen = GetDC(None);
+            let need_new = match guard.as_ref() {
+                Some(b) => b.w != canvas.w || b.h != canvas.h,
+                None => true,
+            };
+            if need_new {
+                if let Some(old_buf) = guard.take() {
+                    SelectObject(old_buf.hdc, old_buf.old);
+                    let _ = DeleteObject(HGDIOBJ(old_buf.hbmp.0));
+                    let _ = DeleteDC(old_buf.hdc);
+                }
+                let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: canvas.w,
+                        biHeight: -canvas.h, // 顶向下
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: 0, // BI_RGB
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [Default::default()],
+                };
+                let hbmp = match CreateDIBSection(
+                    Some(hdc_mem),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::info(&format!("创建 DIB 失败：{e}"));
+                        let _ = DeleteDC(hdc_mem);
+                        let _ = ReleaseDC(None, hdc_screen);
+                        return;
+                    }
+                };
+                let old = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
+                *guard = Some(LayerBuf {
+                    w: canvas.w,
+                    h: canvas.h,
+                    hdc: hdc_mem,
+                    hbmp,
+                    old,
+                    bits,
+                });
+            }
+            let buf = guard.as_ref().unwrap();
+            if buf.bits.is_null() {
                 let _ = ReleaseDC(None, hdc_screen);
                 return;
             }
-        };
-        let old = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
-        std::ptr::copy_nonoverlapping(
-            canvas.px.as_ptr() as *const core::ffi::c_void,
-            bits,
-            canvas.px.len(),
-        );
-
-        let size = SIZE {
-            cx: canvas.w,
-            cy: canvas.h,
-        };
-        let pt = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0,  // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
-        };
-        // pptdst 传 None：否则 UpdateLayeredWindow 会把窗口搬到屏幕 (0,0)
-        if let Err(e) = UpdateLayeredWindow(
-            hwnd,
-            Some(hdc_screen),
-            None,
-            Some(&size),
-            Some(hdc_mem),
-            Some(&pt),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        ) {
-            log::info(&format!("UpdateLayeredWindow 失败：{e}"));
+            std::ptr::copy_nonoverlapping(
+                canvas.px.as_ptr() as *const core::ffi::c_void,
+                buf.bits,
+                canvas.px.len(),
+            );
+            let size = SIZE {
+                cx: canvas.w,
+                cy: canvas.h,
+            };
+            let pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,  // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
+            // pptdst 传 None：否则 UpdateLayeredWindow 会把窗口搬到屏幕 (0,0)
+            if let Err(e) = UpdateLayeredWindow(
+                hwnd,
+                Some(hdc_screen),
+                None,
+                Some(&size),
+                Some(buf.hdc),
+                Some(&pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            ) {
+                log::info(&format!("UpdateLayeredWindow 失败：{e}"));
+            }
+            ReleaseDC(None, hdc_screen);
         }
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(None, hdc_screen);
-    }
+    });
 }
 
 #[cfg(test)]
